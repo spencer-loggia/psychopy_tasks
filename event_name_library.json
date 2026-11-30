@@ -200,12 +200,12 @@
     "timeout_interval": {
       "code": 4,
       "event_type": "frame_flip",
-      "description": "A timeout interval began at the post-choice gray-screen flip, replacing the reward interval."
+      "description": "A timeout interval began at the gray-screen flip; trials and rewards are inhibited during this interval."
     },
     "inter_trial_interval": {
       "code": 5,
       "event_type": "lifecycle",
-      "description": "The inter-trial interval began after the reward or timeout interval; the gray screen remains unchanged."
+      "description": "The inter-trial interval began; the gray screen remains unchanged until the next task phase."
     },
     "sync_bar_flip": {
       "code": 120,
@@ -241,6 +241,31 @@
       "code": 124,
       "event_type": "lifecycle",
       "description": "End/date packet final bit hold completed."
+    },
+    "block_context_on": {
+      "code": 125,
+      "event_type": "frame_flip",
+      "description": "The optional block context symbol became visible."
+    },
+    "block_context_off": {
+      "code": 126,
+      "event_type": "frame_flip",
+      "description": "The block context symbol was removed before trials began."
+    },
+    "stimulus_off": {
+      "code": 127,
+      "event_type": "frame_flip",
+      "description": "Legacy RSVP stimulus offset. Current RSVP runs use option_1_off (1201)."
+    },
+    "fixation_broken": {
+      "code": 207,
+      "event_type": "interaction",
+      "description": "Sustained fixation was lost; presentation and rewards were inhibited."
+    },
+    "screen_touch": {
+      "code": 208,
+      "event_type": "interaction",
+      "description": "A screen touch interrupted RSVP and started or extended its timeout."
     }
   },
   "task_event_sets": {
@@ -261,7 +286,9 @@
       "sync_start_begin",
       "sync_start_end",
       "sync_end_begin",
-      "sync_end_end"
+      "sync_end_end",
+      "block_context_on",
+      "block_context_off"
     ],
     "random_image_sequence": [
       "gray_pre_sequence",
@@ -276,7 +303,9 @@
       "sync_start_begin",
       "sync_start_end",
       "sync_end_begin",
-      "sync_end_end"
+      "sync_end_end",
+      "block_context_on",
+      "block_context_off"
     ],
     "afc_trial_sequence": [
       "trial_cue",
@@ -296,7 +325,9 @@
       "sync_start_begin",
       "sync_start_end",
       "sync_end_begin",
-      "sync_end_end"
+      "sync_end_end",
+      "block_context_on",
+      "block_context_off"
     ],
     "play_video": [
       "video_clip_start",
@@ -313,7 +344,9 @@
       "sync_start_begin",
       "sync_start_end",
       "sync_end_begin",
-      "sync_end_end"
+      "sync_end_end",
+      "block_context_on",
+      "block_context_off"
     ],
     "calibrate_eye_tracker": [
       "pump_on",
@@ -326,7 +359,9 @@
       "sync_start_begin",
       "sync_start_end",
       "sync_end_begin",
-      "sync_end_end"
+      "sync_end_end",
+      "block_context_on",
+      "block_context_off"
     ],
     "active_foraging": [
       "fixation_accepted",
@@ -356,7 +391,9 @@
       "sync_start_begin",
       "sync_start_end",
       "sync_end_begin",
-      "sync_end_end"
+      "sync_end_end",
+      "block_context_on",
+      "block_context_off"
     ],
     "match2cue": [
       "onset_cue_on",
@@ -385,7 +422,9 @@
       "sync_start_begin",
       "sync_start_end",
       "sync_end_begin",
-      "sync_end_end"
+      "sync_end_end",
+      "block_context_on",
+      "block_context_off"
     ],
     "afc_csc1": [
       "onset_cue_on",
@@ -409,7 +448,9 @@
       "sync_start_begin",
       "sync_start_end",
       "sync_end_begin",
-      "sync_end_end"
+      "sync_end_end",
+      "block_context_on",
+      "block_context_off"
     ],
     "stim_set_gallery": [
       "block_start",
@@ -420,14 +461,37 @@
       "sync_start_begin",
       "sync_start_end",
       "sync_end_begin",
-      "sync_end_end"
+      "sync_end_end",
+      "block_context_on",
+      "block_context_off"
+    ],
+    "rsvp": [
+      "block_start",
+      "block_end",
+      "inter_trial_interval",
+      "fixation_accepted",
+      "fixation_broken",
+      "screen_touch",
+      "timeout_interval",
+      "pump_on",
+      "pump_off",
+      "sync_bar_flip",
+      "sync_signal_on",
+      "sync_signal_off",
+      "sync_start_begin",
+      "sync_start_end",
+      "sync_end_begin",
+      "sync_end_end",
+      "block_context_on",
+      "block_context_off"
     ]
   },
   "event_templates": {
     "afc_option_dot": {
       "task_names": [
         "active_foraging",
-        "match2cue"
+        "match2cue",
+        "rsvp"
       ],
       "event_name_regex": "^option_(?P<option_index>[1-9][0-9]*)_dot$",
       "code_base": 1000,
@@ -437,7 +501,8 @@
     },
     "afc_option_off": {
       "task_names": [
-        "active_foraging"
+        "active_foraging",
+        "rsvp"
       ],
       "event_name_regex": "^option_(?P<option_index>[1-9][0-9]*)_off$",
       "code_base": 1200,
@@ -448,7 +513,8 @@
     "afc_option_on": {
       "task_names": [
         "active_foraging",
-        "match2cue"
+        "match2cue",
+        "rsvp"
       ],
       "event_name_regex": "^option_(?P<option_index>[1-9][0-9]*)_on$",
       "code_base": 1100,

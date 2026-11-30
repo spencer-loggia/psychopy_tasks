@@ -253,6 +253,7 @@ class EyeTrackingConfigTests(unittest.TestCase):
                     if section["record_video"]:
                         enabled.add(str(path.relative_to(root)))
         self.assertEqual(enabled, {"config_files/csc2/yuri_af_ephys_20261118.json",
+                                   "config_files/csc2/ephys_rsvp_fixation.json",
                                    "config_files/video/play_video_config.json"})
 
     def test_recording_has_no_polling_rate_and_uart_defaults_to_100_hz(self):

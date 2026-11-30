@@ -56,7 +56,10 @@ from bin.afc_geometry import (
     normalize_placement_distribution,
     prepare_afc_placement,
 )
-from bin.afc_stimuli import render_afc_stimulus
+from bin.afc_stimuli import (
+    generate_sampled_trial as _generate_active_foraging_trial,
+    decode_sampled_trial as _decode_trial_payload,
+)
 from bin.frame_timing import (
     DEFAULT_FLIP_SUBMISSION_LEAD_FRACTION,
     plan_frame_duration,
@@ -95,106 +98,6 @@ from task.active_foraging_timing import (
     run_outcome_interval,
     validate_duration_for_presentation_mode,
 )
-
-
-def _generate_active_foraging_trial(trial_idx: int, config: dict) -> dict:
-    """
-    Generate a single trial for the active foraging task.
-    Called by TrialBufferManager in a background process.
-    
-    Args:
-        trial_idx: 1-based trial index
-        config: Dictionary with all parameters needed for trial generation
-    
-    Returns:
-        Dictionary with trial data including trial_options, trial_option_meta, and rendered stimuli
-    """
-    # Extract config
-    base_pairs = [tuple(x) for x in config["base_pairs"]]
-    shape_ids = [int(x) for x in config["shape_ids"]]
-    color_id_matrix = np.array(config["color_id_matrix"], dtype=int)
-    flat_probs = np.array(config["flat_probs"], dtype=float)
-    num_afc = int(config["num_afc"])
-    n_lum_levels = int(config["n_lum_levels"])
-    n_trials = int(config["n_trials"])
-    image_size = tuple(config["image_size"])
-    bg = tuple(config["bg"])
-    total_nonzero = int(config["total_nonzero"])
-    shapes = {int(k): Path(v) for k, v in config["shapes"].items()}
-    colors = {int(k): tuple(v) for k, v in config["colors"].items()}
-    seed = config.get("seed", None)
-    stroke_width = config.get("stroke_width", None)
-    stroke_color = tuple(config["stroke_color"]) if config.get("stroke_color") is not None else None
-    stroke_linejoin = config.get("stroke_linejoin", None)
-    stroke_linecap = config.get("stroke_linecap", None)
-    
-    # Initialize RNG (use seed + trial_idx for reproducibility per trial)
-    rng_seed = None if seed is None else int(seed) + trial_idx
-    rng = np.random.default_rng(rng_seed)
-    
-    # Check if we're done (when running with fixed n_trials)
-    if n_trials > 0 and trial_idx > n_trials:
-        return {"type": "done"}
-    
-    # Sample color-shape pairs for this trial
-    if total_nonzero >= num_afc:
-        picks = rng.choice(len(base_pairs), size=num_afc, replace=False, p=flat_probs)
-    else:
-        picks = rng.choice(len(base_pairs), size=num_afc, replace=True, p=flat_probs)
-    
-    trial_options: List[Tuple[int, int]] = []
-    trial_option_meta: List[Tuple[int, int, int]] = []
-    rendered: Dict[Tuple[int, int], np.ndarray] = {}
-    
-    for i in picks:
-        shape_idx, color_idx = base_pairs[int(i)]
-        lum_idx = int(rng.integers(0, n_lum_levels))
-        sid = int(shape_ids[shape_idx])
-        cid = int(color_id_matrix[lum_idx, color_idx])
-        pair = (sid, cid)
-        trial_options.append([int(sid), int(cid)])  # Store as list for serialization
-        trial_option_meta.append([int(shape_idx), int(color_idx), int(lum_idx)])  # Store as list
-        
-        # Rasterize if not already done
-        if pair not in rendered:
-            pil = render_afc_stimulus(
-                pair,
-                shapes=shapes,
-                colors=colors,
-                image_size=image_size,
-                bg=bg,
-                stroke_color=stroke_color,
-                stroke_width=stroke_width,
-                stroke_linejoin=stroke_linejoin,
-                stroke_linecap=stroke_linecap,
-            )
-            rendered[pair] = np.asarray(pil)
-    
-    # Convert rendered dict keys to strings for serialization
-    rendered_serializable = {f"{k[0]}_{k[1]}": v for k, v in rendered.items()}
-    
-    return {
-        "type": "trial",
-        "trial_idx": int(trial_idx),
-        "trial_options": trial_options,
-        "trial_option_meta": trial_option_meta,
-        "rendered": rendered_serializable,
-    }
-
-
-def _decode_trial_payload(payload: dict) -> Tuple[List[Tuple[int, int]], List[Tuple[int, int, int]], Dict[Tuple[int, int], Any]]:
-    if payload.get("type") == "done":
-        return [], [], {}
-    if payload.get("type") != "trial":
-        raise RuntimeError(f"Unexpected payload from trial buffer: {payload}")
-
-    trial_options = [tuple(x) for x in payload["trial_options"]]
-    trial_option_meta = [tuple(x) for x in payload["trial_option_meta"]]
-    preloaded: Dict[Tuple[int, int], Any] = {}
-    for key_str, arr in payload["rendered"].items():
-        sid, cid = map(int, key_str.split('_'))
-        preloaded[(sid, cid)] = arr
-    return trial_options, trial_option_meta, preloaded
 
 
 def _build_behavior_fieldnames(num_afc: int) -> List[str]:
@@ -386,6 +289,7 @@ def run_task(
     choice_period_idicator_tone: bool = False,
     require_saccade_to_all_options: bool = True,
     network_events_config=None,
+    block_context_symbol=None,
 ):
     validate_choice_tone(choice_period_idicator_tone)
     placement_distribution = normalize_placement_distribution(placement_distribution)
@@ -760,6 +664,7 @@ def run_task(
     session_logs.set_eye_tracking_screen(main_scene_size, stimulus_rotation_degrees)
     utils.configure_sync_bar(
         win, sync_bar, sync_pin=sync_pin, event_logger=logger,
+        block_context_symbol=block_context_symbol,
         session_logs=session_logs, screen_config=screen_config,
         experimenter_preview=experimenter_preview,
         rotation_degrees=stimulus_rotation_degrees,
@@ -1465,6 +1370,7 @@ def main():
 
     try:
         task_end_status = run_task(
+            block_context_symbol=cfg.get("block_context_symbol"),
             network_events_config=load_network_event_settings({**cfg, "subject": subject}, config_path=args.config),
             eye_tracking_config=load_eye_tracking_settings(cfg),
             colors_tsv=colors_tsv,

@@ -125,6 +125,7 @@ class TaskEyeTrackingTests(unittest.TestCase):
             "afc_csc1",
             "afc_trial_sequence",
             "random_image_sequence",
+            "rsvp",
         ):
             with self.subTest(task=task), tempfile.TemporaryDirectory() as tmp:
                 logs = SessionLogBundle(

@@ -1,0 +1,481 @@
+"""Fixation-contingent rapid serial presentation of uniform shape/color pairs."""
+
+import argparse
+from collections import deque
+import json
+import math
+import random
+import sys
+import time
+from pathlib import Path
+
+_project_root = Path(__file__).resolve().parents[1]
+if str(_project_root) not in sys.path:
+    sys.path.insert(0, str(_project_root))
+
+from psychopy import event, visual
+
+from bin import utils
+from bin.afc_stimuli import load_afc_stimulus_space, generate_sampled_trial, decode_sampled_trial
+from bin.affinity import build_main_and_worker_affinity_plan, set_process_cpu_affinity
+from bin.config import load_config, validate_config
+from bin.daqc2_outputs import DAQC2DigitalOutputs, TriggeredDOUTPulseController
+from bin.dot_fixation import DotFixationGate, FIXATION_ACCEPT_FRACTION, FIXATION_RADIUS_EPSILON_PX
+from bin.eye_tracking_config import load_eye_tracking_settings
+from bin.fixation_reward import SustainedFixationReward
+from bin.frame_timing import (
+    DEFAULT_FLIP_SUBMISSION_LEAD_FRACTION, flip_with_timestamps, validate_requested_durations, wait_until,
+)
+from bin.logger import SessionLogBundle
+from bin.network_events import load_network_event_settings
+from bin.screen import (
+    ExperimenterPreview, describe_screen, load_screen_config, oriented_size, resolve_scene_size,
+    rotate_centered_point, serialize_preview_image, set_window_mouse_visible,
+    software_stimulus_rotation,
+)
+from bin.task_lifecycle import USER_EXIT_CODE
+from bin.touch_input import AFC_INPUT_POLL_INTERVAL_S, MousePressTracker
+from task.rsvp_timing import BEHAVIOR_FIELDS, RSVPSequence
+
+
+class _ExitRequested(Exception):
+    pass
+
+
+def run_task(cfg, *, screen_config, config_path=None):
+    validate_config(cfg, required=[
+        "config_name", "subject", "colors_tsv", "shapes_tsv", "n",
+        "n_colors", "n_shapes", "n_lum_levels", "duration", "iti", "image_size",
+    ])
+    if cfg.get("fixed_positions", True) is not True:
+        raise ValueError("RSVP currently requires fixed_positions=true")
+    eye_settings = load_eye_tracking_settings(cfg)
+    if eye_settings is None:
+        raise ValueError("RSVP requires eye_tracking.enabled=true")
+    n = cfg["n"]
+    duration, iti = float(cfg["duration"]), float(cfg["iti"])
+    pulse_s = float(cfg.get("pump_pulse_time_seconds", 0.08))
+    delay_s = float(cfg.get("pump_delay_time", 0))
+    touch_timeout = float(cfg.get("timeout_duration_seconds", 4))
+    validate_requested_durations(
+        dict(duration=duration, iti=iti, pump_pulse_time_seconds=pulse_s,
+             pump_delay_time=delay_s, timeout_duration_seconds=touch_timeout),
+        positive={"duration", "iti"}, context="RSVP",
+    )
+    center = tuple(map(float, cfg.get("center_point", (0, 0))))
+    if len(center) != 2 or not all(math.isfinite(v) for v in center):
+        raise ValueError("center_point must contain two finite pixel coordinates")
+    image_size = tuple(cfg["image_size"])
+    if len(image_size) != 2 or any(type(v) is not int or v <= 0 for v in image_size):
+        raise ValueError("image_size must contain two positive integers")
+    gate = DotFixationGate(
+        eye_settings, fixation_criteria_s=cfg.get("fixation_criteria_s", 0.2),
+        fixation_window_radius=cfg.get("fixation_window_radius", 100), sustained=True,
+    )
+    policy = SustainedFixationReward(
+        gate, fixation_reward_interval=cfg.get("fixation_reward_interval"),
+        fixation_reward_jitter=cfg.get("fixation_reward_jitter"),
+        broken_fixation_timeout=cfg.get("broken_fixation_timeout"),
+        rng=random.Random(cfg.get("seed")),
+    )
+    if policy.interval is not None and delay_s + pulse_s >= policy.interval - policy.jitter:
+        raise ValueError("Pump delay plus pulse must be shorter than the minimum fixation reward interval")
+    space = load_afc_stimulus_space(
+        colors_tsv=cfg["colors_tsv"], shapes_tsv=cfg["shapes_tsv"],
+        n_colors=cfg["n_colors"], n_shapes=cfg["n_shapes"], n_lum_levels=cfg["n_lum_levels"],
+    )
+    if space.native_svg_mode:
+        raise ValueError("RSVP requires n_colors > 0")
+    base_pairs = [(shape, color) for shape in range(len(space.shapes)) for color in range(space.n_colors)]
+    worker_cfg = dict(
+        base_pairs=base_pairs, shape_ids=list(space.shapes), color_id_matrix=space.color_id_matrix.tolist(),
+        flat_probs=[1 / len(base_pairs)] * len(base_pairs), total_nonzero=len(base_pairs),
+        num_afc=1, n_lum_levels=space.n_lum_levels, n_trials=0, image_size=image_size,
+        bg=space.bg, shapes={str(k): str(v) for k, v in space.shapes.items()},
+        colors=space.colors, seed=cfg.get("seed"),
+        **{key: cfg.get(key) for key in ("stroke_width", "stroke_color", "stroke_linejoin", "stroke_linecap")},
+    )
+    utils.set_debug(cfg.get("debug", False))
+    logs = win = preview = buffer = pump = None
+    sequence = None
+    current_item = None
+    interrupted = None
+    timeout_active = False
+    timeout_onset = None
+    touch_down = False
+    status = "done"
+    affinity = build_main_and_worker_affinity_plan(main_core=0)
+    try:
+        if affinity.get("worker_cpu_affinity"):
+            set_process_cpu_affinity(affinity["worker_cpu_affinity"])
+        logs = SessionLogBundle(
+            output_root=cfg.get("output_dir", "./logs"), task_name="rsvp", config_name=cfg["config_name"],
+            behavior_fieldnames=BEHAVIOR_FIELDS, auto_flush=False, eye_tracking_config=eye_settings,
+            on_eye_state=gate.observe, eye_recalibration=gate.recalibration,
+            network_events_config=load_network_event_settings(cfg, config_path=config_path),
+        )
+        logger, messages = logs.event_logger, logs.message_logger
+        messages.log("INFO", f"session_start task=rsvp config_name={cfg['config_name']} "
+                     f"subject={str(cfg['subject']).strip()} session_dir={logs.session_dir}")
+        win, main, experimenter = utils.setup_task_window(
+            screen_config, bg_rgb_255=space.bg, fullscreen=cfg.get("fullscreen", True),
+            size=cfg.get("win_size"), allow_same_screen=True,
+        )
+        fps, frame_s = utils.resolve_frame_rate(
+            win, cfg.get("refresh_rate", cfg.get("refrech_rate")), msg_logger=messages, context="rsvp",
+        )
+        rotation = software_stimulus_rotation(main.rotation)
+        native_size = resolve_scene_size(
+            main, fullscreen=cfg.get("fullscreen", True), requested_size=cfg.get("win_size"),
+            realized_size=tuple(win.size),
+        )
+        scene_size = oriented_size(native_size, rotation)
+        messages.log("INFO", f"resolved_screens main={describe_screen(main)} "
+                     f"experimenter={describe_screen(experimenter)}")
+        messages.log("INFO", f"resolved_main_scene_size native_size={native_size[0]}x{native_size[1]} "
+                     f"subject_size={scene_size[0]}x{scene_size[1]} output_rotation={main.rotation} "
+                     f"stimulus_rotation_deg={rotation}")
+        if any(abs(center[i]) + image_size[i] / 2 > scene_size[i] / 2 for i in range(2)):
+            raise ValueError("The RSVP stimulus at center_point must fit on the participant display")
+        logs.set_eye_tracking_screen(native_size, rotation)
+        if cfg.get("touchscreen", False):
+            set_window_mouse_visible(win, False)
+        if experimenter is not None:
+            preview = ExperimenterPreview(
+                experimenter, eye_tracking_shared=logs.eye_tracking_preview,
+                task_label=cfg["config_name"], subject=cfg["subject"], total_trials=n,
+                preserve_scene_transitions=True,
+            )
+            utils.verify_task_window_vblank(win)
+        background = utils.make_bg_rect(win, space.bg)
+        cross = utils.make_fixation_cross(win, size=cfg.get("fixation_size", 20), ori=rotation)
+        if cross is not None:
+            cross.pos = rotate_centered_point(center, rotation)
+        dot = visual.Circle(
+            win, radius=cfg.get("dot_size", 40) / 2, units="pix",
+            pos=rotate_centered_point(center, rotation),
+            fillColor=cfg.get("init_dot_color", cfg.get("dot_color", (50, 50, 50))),
+            lineColor=cfg.get("init_dot_color", cfg.get("dot_color", (50, 50, 50))),
+            colorSpace="rgb255", autoLog=False,
+        )
+        mouse = MousePressTracker(event.Mouse(win=win, visible=not cfg.get("touchscreen", False)))
+        mouse.reset()
+        daq = cfg.get("daq", {})
+        outputs = DAQC2DigitalOutputs(
+            address=daq.get("address", cfg.get("daq_address", 0)),
+            module_name=daq.get("module_name", cfg.get("daq_module_name", "piplates.DAQC2plate")),
+            enabled=cfg.get("raspi", False),
+        )
+        pump = TriggeredDOUTPulseController(outputs, bit=cfg.get("pump_pin", 0))
+        pump.start()
+        buffer = utils.TrialBufferManager(
+            trial_generator_func=generate_sampled_trial, config=worker_cfg,
+            buffer_size=max(1, int(cfg.get("buffer_len_trials", 5))), start_idx=1,
+        )
+        if affinity.get("main_cpu_affinity"):
+            set_process_cpu_affinity(affinity["main_cpu_affinity"])
+
+        def controls():
+            for edge in pump.drain_edges():
+                logger.log_signal(
+                    trial_num=edge.trial_num, event="pump_on" if edge.active else "pump_off",
+                    timestamp_perf_ns=edge.actual_perf_ns,
+                    requested_timestamp_perf_ns=edge.requested_perf_ns,
+                    requested_duration=edge.pulse_duration_s,
+                )
+            if pump.failure is not None:
+                raise RuntimeError("RSVP reward output failed") from pump.failure
+            if event.getKeys(["escape"]) or (preview is not None and preview.poll()):
+                raise _ExitRequested
+            return False
+
+        def draw(item=None, *, cue=False):
+            background.draw()
+            if cross is not None:
+                cross.draw()
+            if cue:
+                dot.draw()
+            elif item is not None:
+                item["stimulus"].draw()
+
+        def show_preview(item=None, *, cue=False):
+            if preview is None:
+                return
+            if sequence is not None:
+                preview.set_trial_progress(
+                    sequence.trial_num, n, completed_trials=sequence.completed_trials,
+                )
+            preview.show_static_scene(
+                bg_rgb_255=space.bg, main_size=scene_size, main_rotation_deg=0,
+                images=[] if item is None else [item["preview"]],
+                dots=[dict(pos=center, radius=cfg.get("dot_size", 40) / 2,
+                           color=cfg.get("init_dot_color", cfg.get("dot_color", (50, 50, 50))))] if cue else [],
+                fixation_size=cfg.get("fixation_size", 20) if item is None and not cue else 0,
+                fixation_position=center,
+            )
+
+        def interrupt(reason, now_s, timestamp_ns=None):
+            nonlocal interrupted
+            interrupted = reason
+            pump.cancel()
+            policy.inhibit(now_s=now_s, duration_s=touch_timeout if reason == "touch" else policy.timeout)
+            if current_item is not None:
+                current_item["outcome"] = reason
+                current_item["interruption_perf_ns"] = timestamp_ns if timestamp_ns is not None else round(now_s * 1e9)
+            logger.log_interaction(
+                trial_num=sequence.current_trial,
+                event="screen_touch" if reason == "touch" else "fixation_broken",
+                timestamp_perf_ns=timestamp_ns if timestamp_ns is not None else round(now_s * 1e9),
+            )
+            if timeout_active:
+                messages.log("INFO", f"timeout_extended trial_num={sequence.current_trial} reason={reason} "
+                    f"reacquire_after_task_time_ns={logger.task_time_ns(timestamp_perf_s=policy.blocked_until_s)}")
+
+        def poll():
+            nonlocal touch_down, interrupted
+            try:
+                controls()
+            except _ExitRequested:
+                interrupted = "experimenter_exit"
+                policy.inhibit(now_s=time.perf_counter(), duration_s=0)
+                pump.cancel()
+                if current_item is not None:
+                    current_item["outcome"] = interrupted
+                return True
+            sample = mouse.poll()
+            touch_down = sample.down
+            now = time.perf_counter()
+            if sample.press_started or (sample.down and not timeout_active and interrupted is None):
+                interrupt("touch", now, sample.timestamp_perf_ns)
+            if timeout_active:
+                return False
+            if interrupted is not None:
+                return True
+            state = policy.poll(now_s=now)
+            if state == "broken":
+                interrupt("fixation_broken", now, round(policy.broken_at_s * 1e9))
+                return True
+            if state == "acquired":
+                logger.log_interaction(trial_num=None,
+                                       event="fixation_accepted", timestamp_perf_s=now)
+            # A busy acquisition lock is not fresh evidence for a reward.
+            if state in ("active", "acquired") and policy.take_reward(now_s=now):
+                pump.request(duration_s=pulse_s, delay_s=delay_s,
+                             trial_num=sequence.current_trial)
+            return False
+
+        def begin_timeout(blank):
+            nonlocal timeout_onset
+            if interrupted not in ("touch", "fixation_broken"):
+                return
+            timeout_onset = blank
+            timeout_s = touch_timeout if interrupted == "touch" else policy.timeout
+            logger.log_frame_flip(
+                trial_num=sequence.current_trial, event="timeout_interval",
+                timestamp_perf_ns=blank.actual_perf_ns,
+                requested_timestamp_perf_ns=blank.requested_perf_ns, requested_duration=timeout_s,
+            )
+            policy.blocked_until_s = max(policy.blocked_until_s, blank.actual_perf_s + timeout_s)
+            messages.log("INFO", f"timeout_started trial_num={sequence.current_trial} reason={interrupted} "
+                f"reacquire_after_task_time_ns={logger.task_time_ns(timestamp_perf_s=policy.blocked_until_s)}",
+                timestamp_perf_ns=blank.actual_perf_ns)
+
+        sequence = RSVPSequence(
+            win=win, fps=fps, duration=duration, iti=iti, n=n, draw=draw, poll=poll,
+            logger=logger, behavior_logger=logs.behavior_logger, show_preview=show_preview,
+            message_logger=messages,
+            on_interrupted_clear=begin_timeout,
+        )
+
+        def prepare():
+            payload = None
+            while payload is None:
+                controls()
+                if timeout_active:
+                    poll()
+                payload = buffer.get_next_trial(timeout=0.01)
+            pairs, metadata, rendered = decode_sampled_trial(payload)
+            pair = pairs[0]
+            stimulus = utils.make_image_stim_from_array(
+                win, rendered[pair], size=image_size, ori=rotation,
+            )
+            stimulus.pos = rotate_centered_point(center, rotation)
+            return dict(
+                pair=pair, metadata=metadata[0], stimulus=stimulus, position=center,
+                preview=dict(image_payload=serialize_preview_image(rendered[pair]),
+                             pos=center, size=image_size, ori=0) if preview is not None else None,
+            )
+
+        # All textures for an uninterrupted block are prepared before its cue.
+        # An interrupted attempt gets a fresh uniform sample during timeout.
+        prepared = deque(prepare() for _ in range(n))
+        messages.log("INFO", "rsvp_settings " + json.dumps({
+            "stimuli": {
+                "shapes_tsv": str(Path(cfg["shapes_tsv"]).resolve()),
+                "colors_tsv": str(Path(cfg["colors_tsv"]).resolve()),
+                "n_shapes": len(space.shapes), "n_colors": space.n_colors,
+                "n_lum_levels": space.n_lum_levels, "seed": cfg.get("seed"),
+                "sampling": "uniform_base_pairs_and_luminance_with_replacement",
+                "image_size": image_size, "background_rgb": space.bg,
+                **{key: cfg.get(key) for key in ("stroke_width", "stroke_color", "stroke_linejoin", "stroke_linecap")},
+            },
+            "gate": {
+                "fixation_criteria_s": gate.fixation_criteria_s,
+                "initial_fixation_window_radius_px": gate.fixation_window_radius,
+                "max_sample_age_s": eye_settings.uart.max_sample_age_s,
+                "broken_fixation_timeout": policy.timeout,
+            },
+            "presentation": {
+                "n_trials": n, "duration_s": duration, "iti_s": iti,
+                "fixed_positions": True, "center_point": center,
+                "fixation_size": cfg.get("fixation_size", 20), "dot_size": cfg.get("dot_size", 40),
+                "init_dot_color": cfg.get("init_dot_color", cfg.get("dot_color", (50, 50, 50))),
+                "block_context_symbol": cfg.get("block_context_symbol"),
+                "timeout_duration_seconds": touch_timeout,
+            },
+            "reward": {
+                "pump_pulse_time_seconds": pulse_s, "pump_delay_time": delay_s,
+                "fixation_reward_interval": policy.interval, "fixation_reward_jitter": policy.jitter,
+            },
+            "hardware": {"enabled": outputs.enabled, **(
+                {"daq_address": outputs.address, "daq_module_name": outputs.module_name,
+                 "pump_pin": cfg.get("pump_pin", 0)} if outputs.enabled else {}
+            )},
+            "implementation": {
+                "input_poll_interval_s": AFC_INPUT_POLL_INTERVAL_S,
+                "fixation_accept_fraction": FIXATION_ACCEPT_FRACTION,
+                "fixation_radius_epsilon_px": FIXATION_RADIUS_EPSILON_PX,
+                "flip_submission_lead_fraction": DEFAULT_FLIP_SUBMISSION_LEAD_FRACTION,
+            },
+        }, sort_keys=True, separators=(",", ":")))
+        messages.log("INFO", f"timing_quantization_global fps={fps:.6f} frame_dur_s={frame_s:.9f} "
+                     f"duration={duration:.6f}s-> {sequence.duration.frame_count}fr({sequence.duration.scheduled_s:.6f}s) "
+                     f"iti={iti:.6f}s-> {sequence.iti.frame_count}fr({sequence.iti.scheduled_s:.6f}s)")
+        messages.log("INFO", f"task_ready n_trials={n} prepared_trials={len(prepared)}")
+        utils.configure_sync_bar(
+            win, cfg.get("sync_bar"), sync_pin=cfg.get("sync_pin", 18), event_logger=logger,
+            session_logs=logs, screen_config=screen_config, experimenter_preview=preview,
+            rotation_degrees=rotation, frame_duration_s=frame_s, msg_logger=messages,
+            block_context_symbol=cfg.get("block_context_symbol"),
+        )
+        while sequence.completed_trials < n:
+            interrupted = None
+            timeout_active = False
+            timeout_onset = None
+            sequence.current_trial = None
+            offset = None
+            draw(cue=True)
+            cue_on = flip_with_timestamps(win)
+            gate.start([center], screen_size=scene_size, onset_perf_s=cue_on.actual_perf_s)
+            logger.log_frame_flip(
+                trial_num=None, event="option_1_dot",
+                timestamp_perf_ns=cue_on.actual_perf_ns, requested_timestamp_perf_ns=cue_on.requested_perf_ns,
+            )
+            show_preview(cue=True)
+            while not policy.active and interrupted is None:
+                wait_until(time.perf_counter() + AFC_INPUT_POLL_INTERVAL_S, poll_callback=poll)
+            target = None
+            while policy.active and interrupted is None and sequence.completed_trials < n:
+                current_item = prepared[0]
+                completed, offset = sequence.present(current_item, target=target)
+                current_item = None
+                if offset is not None:
+                    prepared.popleft()
+                if interrupted is not None:
+                    break
+                if offset is None:
+                    break
+                target = offset.actual_perf_s + sequence.iti.scheduled_s
+                if sequence.completed_trials == n:
+                    sequence.finish_iti(offset.actual_perf_s)
+            if interrupted == "experimenter_exit":
+                raise _ExitRequested
+            if interrupted is not None:
+                # Present blank before output/log flushing or replacement preparation.
+                # The presenter logs an interrupted clear before its behavior
+                # row. Only cue/ITI interruptions need another clearing flip.
+                if timeout_onset is None:
+                    draw()
+                    begin_timeout(flip_with_timestamps(win))
+                show_preview()
+                timeout_active = True
+                logs.flush()
+                while len(prepared) < n - sequence.completed_trials:
+                    prepared.append(prepare())
+                poll()
+                if interrupted == "experimenter_exit":
+                    raise _ExitRequested
+                while time.perf_counter() < policy.blocked_until_s or touch_down:
+                    wait_until(time.perf_counter() + AFC_INPUT_POLL_INTERVAL_S, poll_callback=poll)
+                    if interrupted == "experimenter_exit":
+                        raise _ExitRequested
+        return status
+    except _ExitRequested:
+        status = "experimenter_exit"
+        return status
+    except SystemExit as exc:
+        status = "experimenter_exit" if exc.code == USER_EXIT_CODE else "error"
+        raise
+    except BaseException as exc:
+        status = "error"
+        if logs is not None:
+            logs.message_logger.log("ERROR", f"task_failed error={type(exc).__name__}: {exc}")
+        raise
+    finally:
+        gate.stop()
+        try:
+            if pump is not None:
+                pump.stop()
+                if logs is not None:
+                    for edge in pump.drain_edges():
+                        logs.event_logger.log_signal(
+                            trial_num=edge.trial_num, event="pump_on" if edge.active else "pump_off",
+                            timestamp_perf_ns=edge.actual_perf_ns,
+                            requested_timestamp_perf_ns=edge.requested_perf_ns,
+                            requested_duration=edge.pulse_duration_s,
+                        )
+        finally:
+            try:
+                if win is not None:
+                    utils.finish_block_sync(win, suppress_errors=True)
+                if buffer is not None:
+                    buffer.close()
+                if preview is not None:
+                    preview.close()
+            finally:
+                if win is not None:
+                    utils.close_task_window(win)
+                if logs is not None:
+                    logs.message_logger.log("INFO", f"session_end status={status} "
+                        f"total_trials={sequence.trial_num if sequence else 0} "
+                        f"completed_trials={sequence.completed_trials if sequence else 0}")
+                    logs.close()
+                if affinity.get("current_affinity"):
+                    set_process_cpu_affinity(affinity["current_affinity"])
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--config", required=True)
+    for name in ("subject", "output_dir", "main_screen", "experimenter_screen"):
+        parser.add_argument("--" + name)
+    for name in ("n", "seed"):
+        parser.add_argument("--" + name, type=int)
+    parser.add_argument("--refresh_rate", type=float)
+    args = parser.parse_args()
+    cfg = load_config(args.config)
+    cfg.update({key: value for key, value in vars(args).items()
+                if value is not None and key not in ("config", "main_screen", "experimenter_screen")})
+    try:
+        status = run_task(cfg, screen_config=load_screen_config(
+            cfg, cli_main=args.main_screen, cli_experimenter=args.experimenter_screen,
+        ), config_path=args.config)
+        if status != "done":
+            sys.exit(USER_EXIT_CODE)
+    except Exception as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

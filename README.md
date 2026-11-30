@@ -2035,3 +2035,96 @@ Or override a config value from CLI:
 ```bash
 python task/random_image_sequence.py --config example_config.json --n 20 --duration 0.4
 ```
+
+### RSVP fixation task
+
+Launch `python task/rsvp.py --config config_files/csc2/ephys_rsvp_fixation.json`, or use
+**CSC2 → RSVP** in the Raspberry Pi launcher. RSVP requires enabled eye tracking
+and `fixed_positions=true`; `center_point` is the stimulus/fixation position in
+participant-view pixels.
+
+RSVP uses the same shape/color sampler, SVG renderer and TSV ordering as active
+foraging. Base shape/color pairs are uniform, and luminance is independently
+uniform across `n_lum_levels`. Sampling is with replacement across presentations.
+The first color TSV row supplies the background grey and is excluded from the
+stimulus palette. `seed` makes the sequence reproducible.
+
+A dot at `center_point` cues acquisition. After continuous gaze within
+`fixation_window_radius` for `fixation_criteria_s`, fixation registers, one pump
+pulse is requested immediately, and the dot disappears. The task alternates a
+stimulus for `duration` seconds and grey for `iti` seconds. The small fixation
+cross remains underneath the dot/stimulus and is visible during grey intervals.
+Both visual durations must be positive; each occupies at least one refresh.
+Visual durations use the shared refresh-locked scheduler; requested and actual
+onset/offset times and missed-transition measurements are logged.
+
+During sustained fixation, subsequent rewards are scheduled every
+`fixation_reward_interval + uniform(-fixation_reward_jitter, fixation_reward_jitter)`
+seconds. Jitter defaults to zero; without an interval, only acquisition is
+rewarded. Each reward uses `pump_pulse_time_seconds` and optional
+`pump_delay_time`. Hardware writes and pulse offsets run off the presentation
+thread. Pump delay plus pulse width must be shorter than the minimum reward
+interval.
+
+Breaking fixation blanks the stimulus on the next achievable refresh and
+cancels rewards. `broken_fixation_timeout` (default zero) must expire before the
+dot reappears and a fresh full fixation can register. A touch, including a short
+buffered tap, similarly blanks the screen and uses `timeout_duration_seconds`.
+Further touches extend that timeout, and a held touch prevents reacquisition.
+The cross remains visible during these blank intervals. Missing/stale gaze or a
+blink breaks an acquired fixation; a brief loss cannot be erased by looking
+back before the next presentation poll. Other tasks retain their existing
+fixation and reward behavior when the new scheduling settings are absent.
+
+`n` counts completed, uninterrupted presentations. Every actual stimulus onset
+increments `trial_num`, including interrupted presentations. `behavior_log.tsv`
+records total attempts via `trial_num`, cumulative `completed_trials`, outcome,
+shape/color/luminance identity and position. Exact presentation times belong in
+the event log.
+The preview shows attempts and completed progress separately. All initial
+stimuli and GPU textures are prepared before the block cue; replacements for
+interrupted attempts are prepared during timeouts, keeping preparation out of
+the rapid presentation sequence. Preloading memory therefore scales with `n`.
+
+RSVP follows the active-foraging log split and naming conventions:
+
+- `event_log.tsv`: `option_1_dot` (1001), `option_1_on` (1101), and
+  `option_1_off` (1201) use the shared option-event templates. On/off events
+  carry flip submission and realized timestamps, with requested stimulus
+  duration on the onset. `inter_trial_interval` (5) starts at a completed
+  stimulus's offset. An interrupted stimulus instead shares its offset flip
+  with `timeout_interval` (4), without a spurious ITI or extra blank flip.
+  Fixation acceptance/loss, screen touches, pump edges, block context and
+  synchronization events retain their shared names. Acquisition cues, accepted
+  fixations and acquisition rewards have a blank `trial_num`: a new numbered
+  trial starts only when a stimulus appears. A numbered trial owns its ITI.
+- `message_log.tsv`: `session_start`, resolved screen geometry, one
+  `rsvp_settings` JSON record, `timing_quantization_global` and `task_ready`
+  describe the effective block setup before presentation. Settings include TSV
+  sources, sampling/seed, render parameters, fixation rules, reward schedule,
+  timeouts and timing constants. Each actual presentation gets `trial_loaded`
+  (indices and TSV IDs) and `position_assigned` before its onset, followed by
+  `main_display_timing`. Timeout diagnostics and final trial counts also live
+  here. Messages are buffered during rapid presentation.
+- `behavior_log.tsv`: one row per actual presentation, including interrupted
+  attempts. `shape_0`, `color_0`, and `lum_0` have the same zero-based meanings as
+  active foraging: shape index, base-color index and luminance-level index in
+  TSV order. `shape_id_0` and `color_id_0` retain the actual TSV IDs; the color ID
+  identifies the selected color/luminance row. `option_0_x/y` are participant
+  pixels. `completed`, `completed_trials`, `outcome` and the shared
+  `main_display_*` timing summaries describe the attempt. There are no choice,
+  reaction-time, reward-level or duplicated onset/offset/duration columns.
+- Network streaming uses the same protocol as active foraging: block identity,
+  subject, task/config names and clock metadata first, followed by exact
+  `event_log` and `behavior_log` rows. Trial identity is transmitted in the
+  behavior row at presentation end. Diagnostic messages stay local. Enqueuing
+  does not wait for a receiver or for a disk flush.
+
+### Block context symbols
+
+Visual task configs accept optional `block_context_symbol` text (for example,
+`"A"` or `"B"`). It appears as large centered text for one second after acquisition
+setup/the synchronization start marker and before trials. The symbol respects
+the participant display rotation and logs `block_context_on` and
+`block_context_off`. An omitted, null or empty symbol adds no display interval.
+This applies to RSVP, active foraging and the other visual task entry points.

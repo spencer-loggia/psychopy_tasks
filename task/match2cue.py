@@ -385,6 +385,7 @@ def run_task(cfg: Dict[str, Any], *, screen_config: Dict[str, Any], config_path=
     session_logs.set_eye_tracking_screen(main_scene_size, stimulus_rotation_degrees)
     utils.configure_sync_bar(
         win, cfg.get("sync_bar"), sync_pin=sync_pin, event_logger=logger,
+        block_context_symbol=cfg.get("block_context_symbol"),
         session_logs=session_logs, screen_config=screen_config,
         experimenter_preview=experimenter_preview,
         rotation_degrees=stimulus_rotation_degrees,

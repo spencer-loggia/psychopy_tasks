@@ -118,6 +118,7 @@ def run_task(
     eye_tracking_config=None,
     sync_bar=None,
     network_events_config=None,
+    block_context_symbol=None,
 ):
     # Configure debug behavior before any rasterization
     utils.set_debug(debug)
@@ -218,6 +219,7 @@ def run_task(
         utils.verify_task_window_vblank(win)
     utils.configure_sync_bar(
         win, sync_bar, sync_pin=sync_pin, event_logger=logger,
+        block_context_symbol=block_context_symbol,
         session_logs=session_logs, screen_config=screen_config,
         experimenter_preview=preview, rotation_degrees=rotation,
         frame_duration_s=frame_dur, msg_logger=msg_logger,
@@ -470,6 +472,7 @@ def main():
 
     try:
         aborted_by_user = run_task(
+            block_context_symbol=cfg.get("block_context_symbol"),
             network_events_config=load_network_event_settings(cfg, config_path=args.config),
             eye_tracking_config=load_eye_tracking_settings(cfg),
             images_dir=images_dir,

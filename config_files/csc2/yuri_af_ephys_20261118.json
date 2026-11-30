@@ -6,6 +6,7 @@
   "n_lum_levels": 11,
   "shapes_tsv": "./task/resources/csc2/shape_definitions.tsv",
   "colors_tsv": "./task/resources/csc2/mt2_062026_amoledB_colors.tsv",
+  "block_context_symbol": "A",
 
   "freq_space_tsv": {
     "Test": "./task/resources/csc2/freq_space_TY.csv",
@@ -98,8 +99,8 @@
     "sync_pin": 16,
     "enabled": false,
     "height": 20,
-    "interval_mean_seconds": 1.0,
-    "interval_variance_seconds": 0.2
+    "interval_mean_seconds": 0.75,
+    "interval_variance_seconds": 0.25
   },
   "send_network_events": {
     "enabled": true,

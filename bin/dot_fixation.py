@@ -58,7 +58,8 @@ class DotFixationGate:
     The presentation thread reads ``status`` without waiting for the worker.
     """
 
-    def __init__(self, settings, *, fixation_criteria_s, fixation_window_radius):
+    def __init__(self, settings, *, fixation_criteria_s, fixation_window_radius,
+                 sustained=False):
         self.fixation_criteria_s = _positive_setting(fixation_criteria_s, "fixation_criteria_s")
         self.fixation_window_radius = _positive_setting(fixation_window_radius, "fixation_window_radius")
         self._calibration = replace(settings.calibration)
@@ -78,6 +79,10 @@ class DotFixationGate:
         self._stable_window = None
         self._stable_anchor = None
         self._stable_session = None
+        self._sustained = sustained
+        self._accepted_index = None
+        self._break_latched = False
+        self.break_perf_s = None
 
     def start(self, positions, *, screen_size, onset_perf_s,
               allow_unaccepted_recalibration=False):
@@ -99,6 +104,9 @@ class DotFixationGate:
             self._onset_perf_s = onset_perf_s
             self._first_entry_perf_s = None
             self._last_accepted_sample_s = None
+            self._accepted_index = None
+            self._break_latched = False
+            self.break_perf_s = None
             self._recalibrated_targets.clear()
             self._stable_anchor = None
             self._stable_session = None
@@ -155,6 +163,13 @@ class DotFixationGate:
                     window.update(state, True)
                 else:
                     window.clear()
+            # RSVP must notice even a brief loss between presentation polls.
+            # Ordinary option gates retain their existing reacquisition rules.
+            if self._sustained and self._accepted_index is not None:
+                if not self._windows[self._accepted_index - 1].accepts(now_s=state.timestamp_perf_s):
+                    if not self._break_latched:
+                        self.break_perf_s = state.timestamp_perf_s
+                    self._break_latched = True
 
     def reached_dot_before(self, deadline_perf_s):
         """Read the first valid gaze arrival since dot onset, independently of dwell.
@@ -173,14 +188,19 @@ class DotFixationGate:
         successful read, never to a retry or a newer, unexamined observation.
         Even persistent contention therefore cannot keep stale fixation alive.
         """
+        if self._break_latched:
+            return None
         if not self._lock.acquire(blocking=False):
             sample_s = self._last_accepted_sample_s
             if sample_s is not None and not 0 <= now_s - sample_s <= self._max_gap_s:
                 return None
             return FIXATION_UNAVAILABLE
         try:
+            if self._break_latched:
+                return None
             for index, window in enumerate(self._windows, start=1):
                 if window.accepts(now_s=now_s):
+                    self._accepted_index = index
                     self._last_accepted_sample_s = window.history[-1][0]
                     if self.recalibration is not None and index not in self._recalibrated_targets:
                         # Only the first acceptance precedes this dot's reveal.
@@ -204,20 +224,34 @@ class DotFixationGate:
                 # A calibration correction is not a fixation acceptance. The
                 # usual target window still controls reveal and task timing.
             self._last_accepted_sample_s = None
+            if self._sustained and self._accepted_index is not None:
+                self.break_perf_s = now_s
+                self._break_latched = True
             return None
         finally:
             self._lock.release()
 
-    def stop(self):
-        """Stop collecting so intervening stimuli cannot seed the next dot."""
-        with self._lock:
+    def stop(self, *, blocking=True):
+        """Stop collecting; an urgent display interruption may skip a busy lock.
+
+        Even when a nonblocking stop cannot clear history, the next ``start``
+        always resets it at the actual cue flip before accepting gaze again.
+        """
+        if not self._lock.acquire(blocking=blocking):
+            return False
+        try:
             self._targets = ()
             self._windows = ()
             self._onset_perf_s = math.inf
             self._first_entry_perf_s = None
             self._last_accepted_sample_s = None
+            self._accepted_index = None
+            self._break_latched = False
+            self.break_perf_s = None
             self._stable_window = None
             self._stable_anchor = None
             self._stable_session = None
             if self.recalibration is not None:
                 self.recalibration.reset_history()
+        finally:
+            self._lock.release()

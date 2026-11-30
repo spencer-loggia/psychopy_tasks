@@ -1,0 +1,503 @@
+"""Simulated-clock coverage for RSVP counts, interrupts and reward scheduling."""
+
+import csv
+import importlib.util
+import json
+import math
+from pathlib import Path
+import sys
+import tempfile
+import threading
+import time
+import types
+import unittest
+from unittest.mock import Mock, patch
+
+import bin
+import numpy as np
+
+from bin.afc_stimuli import generate_sampled_trial, load_afc_stimulus_space
+from bin.daqc2_outputs import DOUTPulseEdge, TriggeredDOUTPulseController
+from bin.dot_fixation import DotFixationGate, FIXATION_UNAVAILABLE
+from bin.eye_tracking import EyeCalibration, EyeTrackerState, UARTEyeTrackerConfig
+from bin.eye_tracking_config import EyeTrackingSettings
+from bin.fixation_reward import SustainedFixationReward
+from bin.logger import SessionLogBundle
+from bin.screen import ScreenGeometry
+from task.rsvp_timing import BEHAVIOR_FIELDS, RSVPSequence
+from tests.test_active_foraging_fixation import Display, Stimulus
+from tests.test_active_foraging_timing import FakeClock
+from tests.test_network_events import FakeZMQ
+
+
+class SustainedFixationTests(unittest.TestCase):
+    def make_gate(self, sustained=True):
+        gate = DotFixationGate(EyeTrackingSettings(
+            calibration=EyeCalibration(x_scale=1, y_scale=1),
+            uart=UARTEyeTrackerConfig(max_sample_age_s=0.04),
+        ), fixation_criteria_s=0.1, fixation_window_radius=50, sustained=sustained)
+        gate.start([(0, 0)], screen_size=(1000, 600), onset_perf_s=0)
+        return gate
+
+    def feed(self, gate, start, end, *, valid=True):
+        for ms in range(start, end + 1, 10):
+            gate.observe(EyeTrackerState(
+                timestamp_perf_s=ms / 1000, frame_sequence=ms + 1,
+                camera_time_ns=ms * 1_000_000, valid=valid,
+            ))
+
+    def test_short_loss_is_latched_only_for_sustained_gates(self):
+        for sustained in (False, True):
+            gate = self.make_gate(sustained)
+            self.feed(gate, 0, 110)
+            self.assertEqual(gate.status(now_s=0.11), 1)
+            self.feed(gate, 120, 120, valid=False)
+            self.feed(gate, 130, 250)
+            self.assertEqual(gate.status(now_s=0.25), None if sustained else 1)
+            gate.start([(0, 0)], screen_size=(1000, 600), onset_perf_s=0.3)
+            self.feed(gate, 250, 290)
+            self.assertIsNone(gate.status(now_s=0.3))
+            self.feed(gate, 300, 410)
+            self.assertEqual(gate.status(now_s=0.41), 1)
+
+    def test_reward_at_registration_then_jitter_and_fresh_acquisition_after_timeout(self):
+        gate = self.make_gate()
+        rng = Mock()
+        rng.uniform.side_effect = [-0.5, 0.5, 0]
+        policy = SustainedFixationReward(gate, fixation_reward_interval=2,
+            fixation_reward_jitter=0.5, broken_fixation_timeout=3, rng=rng)
+        self.feed(gate, 0, 90)
+        self.assertEqual(policy.poll(now_s=0.09), "waiting")
+        self.assertFalse(policy.take_reward(now_s=0.09))
+        self.feed(gate, 100, 110)
+        self.assertEqual(policy.poll(now_s=0.11), "acquired")
+        self.assertTrue(policy.take_reward(now_s=0.11))
+        self.assertFalse(policy.take_reward(now_s=1.60))
+        self.feed(gate, 120, 1610)
+        self.assertEqual(policy.poll(now_s=1.61), "active")
+        self.assertTrue(policy.take_reward(now_s=1.61))
+        self.assertAlmostEqual(policy.next_reward_s, 4.11)
+        self.feed(gate, 1620, 1620, valid=False)
+        self.assertEqual(policy.poll(now_s=1.62), "broken")
+        self.assertAlmostEqual(policy.blocked_until_s, 4.62)
+        self.feed(gate, 1630, 4620)
+        self.assertFalse(policy.take_reward(now_s=4.61))
+        gate.start([(0, 0)], screen_size=(1000, 600), onset_perf_s=4.62)
+        self.assertEqual(policy.poll(now_s=4.62), "waiting")
+        self.feed(gate, 4620, 4730)
+        self.assertEqual(policy.poll(now_s=4.73), "acquired")
+        self.assertTrue(policy.take_reward(now_s=4.73))
+
+    def test_unavailable_sample_does_not_clear_active_fixation_or_rearm_reward(self):
+        gate = Mock(status=Mock(side_effect=[1, FIXATION_UNAVAILABLE, 1, None]))
+        policy = SustainedFixationReward(gate, fixation_reward_interval=1)
+        self.assertEqual(policy.poll(now_s=0), "acquired")
+        self.assertTrue(policy.take_reward(now_s=0))
+        self.assertEqual(policy.poll(now_s=0.5), "unavailable")
+        self.assertTrue(policy.active)
+        self.assertEqual(policy.poll(now_s=0.6), "active")
+        self.assertFalse(policy.take_reward(now_s=0.6))
+        self.assertEqual(policy.poll(now_s=0.7), "broken")
+
+    def test_invalid_schedules_and_optional_parameters(self):
+        for settings in (dict(fixation_reward_interval=0), dict(fixation_reward_interval=float('nan')),
+                         dict(fixation_reward_interval=1, fixation_reward_jitter=1),
+                         dict(fixation_reward_jitter=-1), dict(broken_fixation_timeout=float('inf'))):
+            with self.subTest(settings=settings), self.assertRaises(ValueError):
+                SustainedFixationReward(Mock(), **settings)
+        policy = SustainedFixationReward(Mock(status=Mock(return_value=1)))
+        policy.poll(now_s=0)
+        self.assertTrue(policy.take_reward(now_s=0))
+        self.assertFalse(policy.take_reward(now_s=100))
+
+    def test_touch_inhibition_never_waits_for_busy_eye_acquisition(self):
+        gate = self.make_gate()
+        self.feed(gate, 0, 110)
+        policy = SustainedFixationReward(gate, fixation_reward_interval=1)
+        self.assertEqual(policy.poll(now_s=0.11), "acquired")
+        gate._lock.acquire()
+        try:
+            policy.inhibit(now_s=0.12, duration_s=3)
+            self.assertFalse(policy.active)
+            self.assertFalse(policy.take_reward(now_s=1))
+            self.assertEqual(policy.poll(now_s=2), "waiting")
+        finally:
+            gate._lock.release()
+        gate.start([(0, 0)], screen_size=(1000, 600), onset_perf_s=3.12)
+        self.assertEqual(policy.poll(now_s=3.12), "waiting")
+
+
+class RSVPSequenceTests(unittest.TestCase):
+    def test_refresh_locked_sequence_and_interrupted_attempt_count(self):
+        clock = FakeClock()
+        win = Display(clock)
+        rows, events = [], []
+        logger = Mock()
+        logger.task_time_ns.side_effect = lambda **kw: kw['timestamp_perf_ns']
+        logger.log_frame_flip.side_effect = lambda **kw: events.append(kw)
+        interrupted = False
+        interrupt_at = math.inf
+        item = dict(pair=(3, 8), metadata=(2, 1, 0), position=(0, 0), outcome="touch")
+        def poll():
+            nonlocal interrupted
+            interrupted = interrupted or clock.seconds() >= interrupt_at
+            return interrupted
+        sequence = RSVPSequence(win=win, fps=60, duration=0.1, iti=0.1, n=2,
+            draw=lambda item: None, poll=poll, logger=logger,
+            behavior_logger=types.SimpleNamespace(writerow=rows.append))
+        with patch('time.perf_counter', side_effect=clock.seconds), \
+             patch('time.perf_counter_ns', side_effect=lambda: clock.ns), \
+             patch('time.sleep', side_effect=clock.sleep):
+            completed, grey = sequence.present(item)
+            self.assertTrue(completed)
+            interrupt_at = grey.actual_perf_s + 0.15
+            completed, grey = sequence.present(item, target=grey.actual_perf_s + 0.1)
+            self.assertFalse(completed)
+            interrupted_edges = [e['timestamp_perf_ns'] for e in events
+                                 if e['trial_num'] == 2 and e['event'] in ('option_1_on', 'option_1_off')]
+            self.assertLess(interrupted_edges[1] - interrupted_edges[0], 100_000_000)
+            interrupted, interrupt_at = False, math.inf
+            completed, grey = sequence.present(item)
+            self.assertTrue(completed)
+        self.assertEqual((sequence.trial_num, sequence.completed_trials), (3, 2))
+        self.assertEqual([row['trial_num'] for row in rows], [1, 2, 3])
+        self.assertEqual([row['completed'] for row in rows], [1, 0, 1])
+        onsets = [row['timestamp_perf_ns'] for row in events if row['event'] == 'option_1_on']
+        self.assertEqual(onsets[1] - onsets[0], 200_000_000)
+        self.assertEqual(sequence.scheduler.missed_transition_count, 0)
+
+    def test_interruption_during_iti_does_not_create_a_trial(self):
+        clock = FakeClock()
+        sequence = RSVPSequence(win=Display(clock), fps=60, duration=0.1, iti=0.1, n=2,
+            draw=Mock(), poll=lambda: clock.seconds() > 10.05,
+            logger=Mock(), behavior_logger=Mock())
+        with patch('time.perf_counter', side_effect=clock.seconds), \
+             patch('time.perf_counter_ns', side_effect=lambda: clock.ns), \
+             patch('time.sleep', side_effect=clock.sleep):
+            self.assertEqual(sequence.present({}, target=10.1), (False, None))
+        self.assertEqual(sequence.trial_num, 0)
+        sequence.behavior.writerow.assert_not_called()
+
+    def test_touch_delivered_during_offset_flip_is_not_completed(self):
+        clock = FakeClock()
+        win = Display(clock)
+        sequence = RSVPSequence(win=win, fps=60, duration=0.1, iti=0.1, n=1,
+            draw=Mock(), poll=lambda: len(win.flips) >= 2, logger=Mock(), behavior_logger=Mock())
+        with patch('time.perf_counter', side_effect=clock.seconds), \
+             patch('time.perf_counter_ns', side_effect=lambda: clock.ns), \
+             patch('time.sleep', side_effect=clock.sleep):
+            complete, _ = sequence.present(dict(pair=(1,1), metadata=(0,0,0), position=(0,0)))
+        self.assertFalse(complete)
+        self.assertEqual((sequence.trial_num, sequence.completed_trials), (1, 0))
+
+    def test_touch_timestamp_after_offset_preserves_completed_trial(self):
+        clock = FakeClock()
+        win = Display(clock)
+        item = dict(pair=(1,1), metadata=(0,0,0), position=(0,0))
+        def poll():
+            if len(win.flips) >= 2:
+                item['interruption_perf_ns'] = clock.ns + 1
+                return True
+            return False
+        sequence = RSVPSequence(win=win, fps=60, duration=0.1, iti=0.1, n=1,
+            draw=Mock(), poll=poll, logger=Mock(), behavior_logger=Mock())
+        with patch('time.perf_counter', side_effect=clock.seconds), \
+             patch('time.perf_counter_ns', side_effect=lambda: clock.ns), \
+             patch('time.sleep', side_effect=clock.sleep):
+            complete, _ = sequence.present(item)
+        self.assertTrue(complete)
+
+
+class TriggeredPumpTests(unittest.TestCase):
+    def test_cancel_pending_and_active_pulses_without_waiting_for_presentation(self):
+        on, off = threading.Event(), threading.Event()
+        edges = []
+        def write(bit, active):
+            edges.append(active)
+            (on if active else off).set()
+        outputs = types.SimpleNamespace(validate_bit=int, open=Mock(), write=write)
+        pump = TriggeredDOUTPulseController(outputs, bit=0)
+        pump.start()
+        try:
+            pump.request(duration_s=1, delay_s=10, trial_num=1)
+            pump.cancel()
+            pump.request(duration_s=1, trial_num=2)
+            self.assertTrue(on.wait(1))
+            off.clear()
+            pump.cancel()
+            self.assertTrue(off.wait(0.5))
+        finally:
+            pump.stop()
+        logged = pump.drain_edges()
+        self.assertEqual([e.trial_num for e in logged], [2, 2])
+        self.assertEqual([e.active for e in logged], [True, False])
+        self.assertFalse(edges[-1])
+
+
+class SamplingTests(unittest.TestCase):
+    def test_uniform_rsvp_uses_the_active_foraging_sampler_with_uniform_luminance(self):
+        space = load_afc_stimulus_space(
+            colors_tsv='task/resources/csc2/mt2_062026_amoledB_colors.tsv',
+            shapes_tsv='task/resources/csc2/shape_definitions.tsv',
+            n_colors=36, n_shapes=36, n_lum_levels=11)
+        self.assertEqual(len(space.stimuli), 36 * 36 * 11)
+        cfg = dict(base_pairs=[(0,0),(0,1),(1,0),(1,1)], shape_ids=[10,20],
+            color_id_matrix=[[100,101],[102,103]], flat_probs=[0.25]*4,
+            num_afc=1, n_lum_levels=2, n_trials=0, image_size=(2,2), bg=(0,0,0),
+            total_nonzero=4, shapes={'10':'a.svg','20':'b.svg'},
+            colors={str(i):(1,2,3) for i in range(100,104)}, seed=7)
+        observed = set()
+        with patch('bin.afc_stimuli.render_afc_stimulus', return_value=np.zeros((2,2,3))):
+            for index in range(1, 100):
+                first = generate_sampled_trial(index, cfg)
+                second = generate_sampled_trial(index, cfg)
+                self.assertEqual(first['trial_options'], second['trial_options'])
+                observed.add(tuple(first['trial_option_meta'][0]))
+        self.assertEqual(observed, {(s,c,l) for s in range(2) for c in range(2) for l in range(2)})
+
+
+def load_rsvp():
+    psychopy = types.ModuleType('psychopy')
+    psychopy.event = types.SimpleNamespace(getKeys=lambda *args, **kwargs: [], Mouse=Mock())
+    psychopy.visual = types.SimpleNamespace(Circle=Stimulus)
+    utils = types.ModuleType('bin.utils')
+    for name in ('set_debug', 'setup_task_window', 'close_task_window', 'resolve_frame_rate',
+                 'verify_task_window_vblank', 'make_bg_rect', 'make_fixation_cross',
+                 'make_image_stim_from_array', 'TrialBufferManager', 'configure_sync_bar', 'finish_block_sync'):
+        setattr(utils, name, Mock())
+    spec = importlib.util.spec_from_file_location('_rsvp_under_test', Path('task/rsvp.py'))
+    module = importlib.util.module_from_spec(spec)
+    with patch.dict(sys.modules, {'psychopy':psychopy, 'bin.utils':utils}), patch.object(bin,'utils',utils,create=True):
+        spec.loader.exec_module(module)
+    return module
+
+
+class RSVPTaskTests(unittest.TestCase):
+    def exercise(self, *, interruption=None, network=False):
+        task = load_rsvp()
+        clock = FakeClock()
+        win = Display(clock)
+        task.utils.setup_task_window.return_value = (win, ScreenGeometry(0,0,0,800,600,rotation='normal'), None)
+        task.utils.resolve_frame_rate.return_value = (60, 1/60)
+        task.utils.make_image_stim_from_array.side_effect = lambda *a, **kw: Stimulus(win, is_image=True, **kw)
+        task.utils.make_bg_rect.return_value = Stimulus(win)
+        task.utils.make_fixation_cross.return_value = Stimulus(win)
+        generated = 0
+        def get_trial(**kwargs):
+            nonlocal generated
+            generated += 1
+            return dict(type='trial', trial_options=[[17, 302]], trial_option_meta=[[2, 4, 7]],
+                        rendered={'17_302': np.zeros((20,20,3), dtype=np.uint8)})
+        task.utils.TrialBufferManager.return_value.get_next_trial.side_effect = get_trial
+        gate = Mock()
+        gate.onset = math.inf
+        gate.recalibration = None
+        gate.fixation_criteria_s, gate.fixation_window_radius = 0.1, 100
+        gate.break_perf_s = None
+        starts = []
+        gate.start.side_effect = lambda *a, **kw: (setattr(gate,'onset',kw['onset_perf_s']), starts.append(kw['onset_perf_s']))
+        fired = False
+        def gate_status(*, now_s):
+            nonlocal fired
+            if now_s < gate.onset + 0.1:
+                return None
+            if interruption == 'fixation_broken' and not fired and win.scenes and win.scenes[-1]:
+                if now_s > gate.onset + 0.15:
+                    fired = True
+                    return None
+            return 1
+        gate.status.side_effect = gate_status
+        def mouse_poll():
+            nonlocal fired
+            press = interruption == 'touch' and not fired and win.scenes and bool(win.scenes[-1]) and clock.seconds() > gate.onset + 0.15
+            if interruption == 'touch_waiting' and not fired:
+                press = gate.onset + 0.02 < clock.seconds() < gate.onset + 0.1
+            if interruption == 'touch_iti' and not fired:
+                press = clock.seconds() > gate.onset + 0.25
+            if press:
+                fired = True
+            return types.SimpleNamespace(press_started=press, down=False, timestamp_perf_ns=clock.ns)
+        task.MousePressTracker = Mock(return_value=types.SimpleNamespace(reset=Mock(), poll=mouse_poll))
+        cfg = dict(config_name='test', subject='Test', n=3, duration=0.1, iti=0.1,
+            image_size=[20,20], shapes_tsv='shapes', colors_tsv='colors', n_shapes=1,n_colors=1,n_lum_levels=1,
+            fixation_reward_interval=0.3, fixation_reward_jitter=0.05, broken_fixation_timeout=0.3,
+            timeout_duration_seconds=0.4, pump_pulse_time_seconds=0.01, eye_tracking={'enabled':True})
+        cfg['seed'] = 17
+        real_logs = SessionLogBundle
+        fake_network = FakeZMQ()
+        if network:
+            cfg.update(send_network_events=True, source_config_file='config_files/csc2/ephys_rsvp_fixation.json')
+        def logs_factory(**kwargs):
+            for key in ('eye_tracking_config', 'on_eye_state', 'eye_recalibration'):
+                kwargs.pop(key)
+            return real_logs(**kwargs)
+        space = types.SimpleNamespace(native_svg_mode=False, shapes={1:Path('shape')}, n_colors=1,
+            color_id_matrix=np.array([[2]]), n_lum_levels=1, bg=(128,128,128), colors={2:(10,20,30)})
+        with tempfile.TemporaryDirectory() as directory, \
+             patch('time.perf_counter', side_effect=clock.seconds), \
+             patch('time.perf_counter_ns', side_effect=lambda: clock.ns), \
+             patch('time.sleep', side_effect=clock.sleep), \
+             patch.object(task, 'SessionLogBundle', side_effect=logs_factory), \
+             patch.object(task,'DotFixationGate',return_value=gate), \
+             patch.object(task,'load_afc_stimulus_space',return_value=space), \
+             patch.object(task,'load_eye_tracking_settings',return_value=EyeTrackingSettings()), \
+             patch.object(task,'TriggeredDOUTPulseController') as pump_class, \
+             patch.dict(sys.modules, {'zmq': fake_network}), \
+             patch.object(task,'build_main_and_worker_affinity_plan',return_value={}):
+            cfg['output_dir'] = directory
+            pump = pump_class.return_value
+            pump.failure = None
+            pump.request_times = []
+            pending_edges = []
+            def request_pulse(*, duration_s, trial_num, delay_s):
+                pump.request_times.append(clock.seconds())
+                onset = clock.ns + round(delay_s * 1e9)
+                offset = onset + round(duration_s * 1e9)
+                index = len(pump.request_times)
+                pending_edges.extend([
+                    DOUTPulseEdge(True, index, onset, onset, duration_s, trial_num),
+                    DOUTPulseEdge(False, index, offset, offset, None, trial_num),
+                ])
+            def drain_edges():
+                ready = [edge for edge in pending_edges if edge.actual_perf_ns <= clock.ns]
+                pending_edges[:] = [edge for edge in pending_edges if edge.actual_perf_ns > clock.ns]
+                return ready
+            def cancel_pulse():
+                # Pending pulses have not started; active ones clear now.
+                pending_edges[:] = [edge if edge.actual_perf_ns <= clock.ns else
+                    DOUTPulseEdge(False, edge.pulse_index, clock.ns, clock.ns, None, edge.trial_num)
+                    for edge in pending_edges if not edge.active or edge.actual_perf_ns <= clock.ns]
+            pump.request.side_effect = request_pulse
+            pump.drain_edges.side_effect = drain_edges
+            pump.cancel.side_effect = cancel_pulse
+            pump.stop.side_effect = cancel_pulse
+            self.assertEqual(task.run_task(cfg,screen_config={}), 'done')
+            rows = list(csv.DictReader(next(Path(directory).rglob('behavior_log.tsv')).open(), delimiter='\t'))
+            events = list(csv.DictReader(next(Path(directory).rglob('event_log.tsv')).open(),delimiter='\t'))
+            self.last_messages = list(csv.DictReader(next(Path(directory).rglob('message_log.tsv')).open(),delimiter='\t'))
+            self.last_code_library = json.loads(next(Path(directory).rglob('event_code_library.json')).read_text())
+            self.last_network = fake_network.messages
+        return rows, events, starts, generated, pump, win
+
+    def test_completed_and_total_counts_and_timeout_reacquisition(self):
+        for interruption in (None, 'touch', 'fixation_broken'):
+            with self.subTest(interruption=interruption):
+                rows, events, starts, generated, pump, win = self.exercise(interruption=interruption)
+                self.assertEqual(len(rows), 3 if interruption is None else 4)
+                self.assertEqual(sum(int(r['completed']) for r in rows), 3)
+                self.assertEqual([int(r['trial_num']) for r in rows], list(range(1,len(rows)+1)))
+                self.assertEqual(generated, len(rows))
+                if interruption is not None:
+                    self.assertEqual(rows[0]['outcome'], interruption)
+                    onset = next(e for e in events if e['event'] == 'option_1_on')
+                    offset = next(e for e in events if e['event'] == 'option_1_off')
+                    self.assertLess(int(offset['task_time_ns']) - int(onset['task_time_ns']), 100_000_000)
+                    timeout = next(e for e in events if e['event'] == 'timeout_interval')
+                    cue = [e for e in events if e['event'] == 'option_1_dot'][1]
+                    self.assertGreaterEqual(int(cue['task_time_ns']) - int(timeout['task_time_ns']),
+                                            (0.4 if interruption=='touch' else 0.3) * 1e9)
+                    self.assertFalse(any(starts[0] + 0.16 < at < starts[1] + 0.1
+                                         for at in pump.request_times))
+                self.assertEqual(rows[-1]['completed_trials'], '3')
+                pump.stop.assert_called_once()
+
+    def test_log_partition_and_pre_trial_information(self):
+        rows, events, _, _, _, _ = self.exercise(interruption='touch')
+        settings_row = next(m for m in self.last_messages if m['message'].startswith('rsvp_settings '))
+        settings = json.loads(settings_row['message'].removeprefix('rsvp_settings '))
+        self.assertEqual(settings['stimuli']['n_lum_levels'], 1)
+        self.assertEqual(settings['stimuli']['sampling'], 'uniform_base_pairs_and_luminance_with_replacement')
+        self.assertTrue(settings['stimuli']['colors_tsv'].endswith('/colors'))
+        self.assertEqual(settings['gate']['fixation_criteria_s'], 0.1)
+        self.assertEqual(settings['gate']['max_sample_age_s'], EyeTrackingSettings().uart.max_sample_age_s)
+        self.assertEqual(settings['presentation']['duration_s'], 0.1)
+        self.assertEqual(settings['reward']['fixation_reward_jitter'], 0.05)
+        self.assertEqual(settings['hardware'], {'enabled': False})
+        self.assertNotIn('hold', settings)
+        self.assertNotIn('choice_time_s', settings['presentation'])
+        self.assertNotIn('reward_space_tsv', settings['stimuli'])
+        self.assertEqual(set(rows[0]), set(BEHAVIOR_FIELDS))
+        for row in rows:
+            self.assertEqual((row['shape_0'], row['color_0'], row['lum_0']), ('2', '4', '7'))
+            self.assertEqual((row['shape_id_0'], row['color_id_0']), ('17', '302'))
+            for field in ('choice_made_index', 'reward_level', 'actual_duration',
+                          'requested_duration', 'stimulus_on_task_time_ns', 'stimulus_off_task_time_ns'):
+                self.assertNotIn(field, row)
+        loaded = [m for m in self.last_messages if m['message'].startswith('trial_loaded ')]
+        positions = [m for m in self.last_messages if m['message'].startswith('position_assigned ')]
+        timing = [m for m in self.last_messages if m['message'].startswith('main_display_timing ')]
+        onsets = [e for e in events if e['event'] == 'option_1_on']
+        self.assertEqual(len(loaded), len(rows))
+        self.assertEqual(len(positions), len(rows))
+        self.assertEqual(len(timing), len(rows))
+        for trial, message, position, onset in zip(range(1, len(rows)+1), loaded, positions, onsets):
+            self.assertIn(f'trial_num={trial} trial_option_meta=[(2, 4, 7)]', message['message'])
+            self.assertIn('trial_options=[(17, 302)]', message['message'])
+            self.assertIn(f'trial_num={trial} option_num=1 screen_px=(0.0, 0.0)', position['message'])
+            self.assertLessEqual(int(message['task_time_ns']), int(onset['requested_task_time_ns']))
+            self.assertLess(int(settings_row['task_time_ns']), int(onset['task_time_ns']))
+        for prefix in ('session_start ', 'resolved_screens ', 'resolved_main_scene_size ',
+                       'timing_quantization_global ', 'task_ready ', 'session_end '):
+            self.assertTrue(any(m['message'].startswith(prefix) for m in self.last_messages), prefix)
+
+    def test_shared_event_codes_and_actual_timeout_flip(self):
+        rows, events, _, _, _, _ = self.exercise(interruption='touch')
+        for name, code, kind in (('option_1_dot', '1001', 'frame_flip'), ('option_1_on', '1101', 'frame_flip'),
+                                 ('option_1_off', '1201', 'frame_flip'), ('inter_trial_interval', '5', 'lifecycle')):
+            matching = [e for e in events if e['event'] == name]
+            self.assertTrue(matching)
+            self.assertTrue(all(e['event_code'] == code and e['event_type'] == kind for e in matching))
+        first_off = next(e for e in events if e['event'] == 'option_1_off')
+        timeout = next(e for e in events if e['event'] == 'timeout_interval')
+        for field in ('task_time_ns', 'requested_task_time_ns', 'trial_num'):
+            self.assertEqual(first_off[field], timeout[field])
+        self.assertEqual([e['trial_num'] for e in events if e['event'] == 'inter_trial_interval'], ['2', '3', '4'])
+        self.assertFalse({'stimulus_on','stimulus_off','stimulus_dot','gray_inter_stimulus','choice_start','reward_interval'}
+                         & {e['event'] for e in events})
+        self.assertTrue(all(e['trial_num'] == '' for e in events if e['event'] in ('option_1_dot','fixation_accepted')))
+        self.assertEqual({v['event'] for v in self.last_code_library.values()}, {e['event'] for e in events})
+
+    def test_network_stream_has_metadata_and_exact_relevant_tsv_rows(self):
+        rows, events, _, _, _, _ = self.exercise(interruption='touch', network=True)
+        self.assertEqual(self.last_network[0]['type'], 'block_start')
+        metadata = self.last_network[0]['metadata']
+        self.assertEqual(metadata['task_name'], 'rsvp')
+        self.assertEqual(metadata['subject'], 'Test')
+        self.assertEqual(metadata['block_config_name'], 'test')
+        self.assertEqual(metadata['config_file_name'], 'ephys_rsvp_fixation.json')
+        self.assertEqual([m['row'] for m in self.last_network if m['type'] == 'event_log'], events)
+        self.assertEqual([m['row'] for m in self.last_network if m['type'] == 'behavior_log'], rows)
+        self.assertEqual({m['type'] for m in self.last_network}, {'block_start','event_log','behavior_log'})
+        self.assertTrue(all(m['block_id'] == metadata['block_id'] for m in self.last_network))
+        timeout_index = next(i for i, m in enumerate(self.last_network)
+                             if m['type'] == 'event_log' and m['row']['event'] == 'timeout_interval')
+        first_behavior_index = next(i for i, m in enumerate(self.last_network) if m['type'] == 'behavior_log')
+        self.assertLess(timeout_index, first_behavior_index)
+        self.assertTrue({'pump_on', 'pump_off'} <= {e['event'] for e in events})
+        acquisitions = [e for e in events if e['event'] == 'fixation_accepted']
+        onsets = [e for e in events if e['event'] == 'option_1_on']
+        for acquisition in acquisitions:
+            next_onset = next(e for e in onsets if int(e['task_time_ns']) > int(acquisition['task_time_ns']))
+            reward = next(e for e in events if e['event'] == 'pump_on' and
+                          int(acquisition['task_time_ns']) <= int(e['task_time_ns']) < int(next_onset['task_time_ns']))
+            self.assertEqual(reward['trial_num'], '')
+
+    def test_touches_during_cue_or_iti_do_not_create_phantom_trials(self):
+        for interruption in ('touch_waiting', 'touch_iti'):
+            with self.subTest(interruption=interruption):
+                rows, events, starts, generated, pump, _ = self.exercise(interruption=interruption)
+                self.assertEqual(len(rows), 3)
+                self.assertEqual([int(r['completed']) for r in rows], [1, 1, 1])
+                self.assertEqual(len(starts), 2)
+                self.assertEqual(generated, 3)
+                self.assertEqual(sum(e['event'] == 'screen_touch' for e in events), 1)
+                loaded = [m for m in self.last_messages if m['message'].startswith('trial_loaded ')]
+                self.assertEqual(len(loaded), len(rows))
+                if interruption == 'touch_waiting':
+                    self.assertGreaterEqual(pump.request_times[0], starts[1] + 0.1)
+
+    def test_fixed_positions_false_is_rejected_before_task_setup(self):
+        task = load_rsvp()
+        with patch.object(task,'validate_config'), self.assertRaisesRegex(ValueError,'fixed_positions'):
+            task.run_task({'fixed_positions':False}, screen_config={})
+        task.utils.setup_task_window.assert_not_called()

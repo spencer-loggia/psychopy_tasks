@@ -7,6 +7,7 @@ ROOT = Path(__file__).resolve().parents[1]
 TASK_ROOT = ROOT / "task"
 SUBJECT_WINDOW_TASKS = {
     "active_foraging.py",
+    "rsvp.py",
     "afc_csc1.py",
     "afc_trial_sequence.py",
     "calibrate_eye_tracker.py",

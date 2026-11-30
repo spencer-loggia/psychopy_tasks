@@ -91,6 +91,10 @@
                 "launch": "task/active_foraging.py",
                 "config": "config_files/csc2/yuri_headfix_train_seq_mem_hold_saccade_20261111.json"
             },
+            "RSVP": {
+                "launch": "task/rsvp.py",
+                "config": "config_files/csc2/ephys_rsvp_fixation.json"
+            },
             "ephys_hold_and_saccade_seq": {
                 "launch": "task/active_foraging.py",
                 "config": "config_files/csc2/yuri_af_ephys_20261118.json"

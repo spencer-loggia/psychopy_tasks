@@ -100,6 +100,8 @@ def validate_config(
     if "choice_period_idicator_tone" in cfg:
         from .choice_tone import validate_choice_tone
         validate_choice_tone(cfg["choice_period_idicator_tone"])
+    if cfg.get("block_context_symbol") is not None and not isinstance(cfg["block_context_symbol"], str):
+        raise ValueError("block_context_symbol must be a string")
     for k in required:
         _expect_key(cfg, k)
 

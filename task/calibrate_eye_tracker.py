@@ -171,6 +171,7 @@ def run_task(
     sync_bar=None,
     sync_pin=18,
     network_events_config=None,
+    block_context_symbol=None,
 ) -> Path:
     uart_config = uart_config or UARTEyeTrackerConfig()
     filter_config = filter_config or EyeFilterConfig()
@@ -369,6 +370,7 @@ def run_task(
         )
         utils.configure_sync_bar(
             main_win, sync_bar, sync_pin=sync_pin, event_logger=logger,
+            block_context_symbol=block_context_symbol,
             session_logs=session_logs, screen_config=screen_config, eye_tracker=tracker,
             experimenter_preview=preview, rotation_degrees=rotation,
             frame_duration_s=sync_frame_duration_s, msg_logger=msg_logger,
@@ -716,6 +718,7 @@ def main():
             value if value is not None else cfg.get(name, default)
         )
     path = run_task(
+        block_context_symbol=cfg.get("block_context_symbol"),
         network_events_config=load_network_event_settings(cfg, config_path=args.config),
         output_dir=args.output_dir or cfg.get("output_dir", "logs"),
         config_name=cfg.get("config_name", "calibrate_eye_tracker"),

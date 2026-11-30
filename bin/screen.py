@@ -2064,7 +2064,7 @@ def _experimenter_preview_process(
                 ),
                 color=_preview_rgb255_to_psychopy(payload.get("fixation_color", (0, 0, 0))),
                 colorSpace="rgb",
-                pos=_map_pos((0, 0)),
+                pos=_map_pos(payload.get("fixation_position", (0, 0))),
                 autoLog=False,
             )
 
@@ -3353,6 +3353,7 @@ class ExperimenterPreview:
         status_boxes: Optional[list[Dict[str, Any]]] = None,
         fixation_size: Optional[float] = None,
         fixation_color: Sequence[int] = (0, 0, 0),
+        fixation_position: Sequence[float] = (0, 0),
         main_rotation_deg: float = 0,
         reward_counts: Any = _UNSET,
         status_counts: Any = _UNSET,
@@ -3371,6 +3372,7 @@ class ExperimenterPreview:
             "status_boxes": list(status_boxes or []),
             "fixation_size": fixation_size,
             "fixation_color": list(fixation_color),
+            "fixation_position": list(fixation_position),
         }
         if reward_counts is not _UNSET:
             payload["reward_counts"] = dict(reward_counts) if reward_counts is not None else None

@@ -1,0 +1,136 @@
+"""Refresh-locked RSVP presentation, independent of task/hardware setup."""
+
+import time
+
+from bin.frame_timing import FrameTransitionScheduler, flip_with_timestamps, plan_frame_duration, wait_until
+from bin.logger import option_position_columns, option_position_values
+
+
+BEHAVIOR_FIELDS = [
+    "trial_num", "shape_0", "color_0", "lum_0", "shape_id_0", "color_id_0",
+    *option_position_columns(0), "completed", "completed_trials", "outcome",
+    "main_display_transition_count", "main_display_transition_misses",
+    "main_display_max_transition_error_s",
+]
+
+
+class RSVPSequence:
+    """Run preloaded presentations while one sustained fixation remains valid.
+
+    Callbacks never load stimuli or perform disk/hardware I/O during a bout.
+    A trial number belongs to each actual onset; completion requires the full
+    requested (refresh-quantized) duration without an interruption.
+    """
+
+    def __init__(self, *, win, fps, duration, iti, n, draw, poll, logger,
+                 behavior_logger, message_logger=None, show_preview=lambda *args: None,
+                 on_interrupted_clear=None):
+        self.win = win
+        self.duration = plan_frame_duration(duration, fps, minimum_frames=1)
+        self.iti = plan_frame_duration(iti, fps, minimum_frames=1 if iti > 0 else 0)
+        self.n = n
+        self.draw = draw
+        self.poll = poll
+        self.logger = logger
+        self.behavior = behavior_logger
+        self.messages = message_logger
+        self.on_interrupted_clear = on_interrupted_clear
+        self.preview = show_preview
+        self.scheduler = FrameTransitionScheduler(1 / fps)
+        self.trial_num = 0
+        self.completed_trials = 0
+        self.current_trial = None
+
+    def flip(self, event, *, item=None, target=None, requested_duration=None,
+             before_flip=None, trial_num=None):
+        self.draw(item)
+        if target is None:
+            if before_flip is not None:
+                before_flip()
+            timing = flip_with_timestamps(self.win)
+        else:
+            timing = self.scheduler.flip_at(
+                self.win, target, poll_callback=self.poll, before_flip_callback=before_flip,
+            )
+        if timing is not None:
+            self.logger.log_frame_flip(
+                trial_num=self.current_trial if trial_num is None else trial_num, event=event,
+                timestamp_perf_ns=timing.actual_perf_ns,
+                requested_timestamp_perf_ns=timing.requested_perf_ns,
+                requested_duration=requested_duration,
+            )
+        return timing
+
+    def present(self, item, *, target=None):
+        """Return (completed, grey flip); log interrupted attempts as well."""
+        if self.poll():
+            return False, None
+        self.scheduler = FrameTransitionScheduler(self.scheduler.frame_duration_s)
+        trial_num = self.trial_num + 1
+
+        def log_pre_trial():
+            # Same diagnostic vocabulary as active foraging. Buffer these rows
+            # only after the onset wait succeeds, so an interrupted ITI cannot
+            # create messages for a presentation that never started.
+            if self.messages is not None:
+                now_ns = time.perf_counter_ns()
+                self.messages.log("INFO", f"trial_loaded trial_num={trial_num} "
+                    f"trial_option_meta={[tuple(item['metadata'])]} trial_options={[tuple(item['pair'])]}",
+                    timestamp_perf_ns=now_ns)
+                self.messages.log("INFO", f"position_assigned trial_num={trial_num} "
+                    f"option_num=1 screen_px={tuple(item['position'])}", timestamp_perf_ns=now_ns)
+
+        onset = self.flip("option_1_on", item=item, target=target, trial_num=trial_num,
+                          requested_duration=self.duration.requested_s, before_flip=log_pre_trial)
+        if onset is None:
+            return False, None
+        self.trial_num = self.current_trial = trial_num
+        item.pop("outcome", None)
+        item.pop("interruption_perf_ns", None)
+        self.preview(item)
+        offset = self.flip(
+            "option_1_off", target=onset.actual_perf_s + self.duration.scheduled_s,
+        )
+        completed = offset is not None
+        if completed and self.poll():
+            # Buffered touches or camera samples may arrive during a blocking
+            # swap. Use their event time to decide whether the full stimulus
+            # completed before the interruption, rather than the poll time.
+            completed = item.get("interruption_perf_ns", offset.actual_perf_ns) > offset.actual_perf_ns
+        if offset is None:
+            # Touch or gaze loss cancels the scheduled offset and blanks on
+            # the very next achievable refresh, without waiting out duration.
+            offset = self.flip("option_1_off")
+        if completed:
+            self.completed_trials += 1
+            self.logger.log_event(
+                trial_num=self.current_trial, event="inter_trial_interval", event_type="lifecycle",
+                timestamp_perf_ns=offset.actual_perf_ns, requested_duration=self.iti.requested_s,
+            )
+        elif self.on_interrupted_clear is not None:
+            self.on_interrupted_clear(offset)
+        shape, color, lum = item["metadata"]
+        self.behavior.writerow({
+            "trial_num": self.trial_num, "completed_trials": self.completed_trials,
+            "completed": int(completed), "shape_0": shape, "color_0": color, "lum_0": lum,
+            "shape_id_0": item["pair"][0], "color_id_0": item["pair"][1],
+            **option_position_values([item["position"]]),
+            "outcome": "completed" if completed else item.get("outcome", "interrupted"),
+            "main_display_transition_count": self.scheduler.transition_count,
+            "main_display_transition_misses": self.scheduler.missed_transition_count,
+            "main_display_max_transition_error_s": self.scheduler.maximum_absolute_error_s,
+        })
+        if self.messages is not None:
+            self.messages.log("INFO", f"main_display_timing trial_num={trial_num} "
+                f"transitions={self.scheduler.transition_count} "
+                f"misses={self.scheduler.missed_transition_count} "
+                f"max_abs_error_s={self.scheduler.maximum_absolute_error_s:.9f} "
+                "scope=scheduled_visual_transitions")
+        self.preview(None)
+        # The completed trial owns its ITI. Acquisition cues start a new bout
+        # with no trial number until the next stimulus actually appears.
+        return completed, offset
+
+    def finish_iti(self, onset_s):
+        # The last stimulus still gets its full configured grey interval.
+        return wait_until(onset_s + self.iti.scheduled_s, poll_callback=self.poll)

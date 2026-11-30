@@ -3,8 +3,77 @@
 from dataclasses import dataclass, replace
 import math
 import threading
+import random
 
 from .eye_tracking import FixationWindow
+from .dot_fixation import FIXATION_UNAVAILABLE
+
+
+class SustainedFixationReward:
+    """Presentation-thread schedule for a sustained dot fixation.
+
+    The existing detector owns gaze histories; this policy owns acquisition,
+    jittered reward deadlines and inhibition. No optional scheduling settings
+    are imposed on ordinary dot gates or rolling-window reward policies.
+    """
+
+    def __init__(self, gate, *, fixation_reward_interval=None,
+                 fixation_reward_jitter=None, broken_fixation_timeout=None, rng=None):
+        self.gate = gate
+        self.interval = (
+            None if fixation_reward_interval is None else
+            _positive_finite_setting(fixation_reward_interval, "fixation_reward_interval")
+        )
+        self.jitter = float(fixation_reward_jitter or 0)
+        self.timeout = float(broken_fixation_timeout or 0)
+        for name, value in (("fixation_reward_jitter", self.jitter),
+                            ("broken_fixation_timeout", self.timeout)):
+            if not math.isfinite(value) or value < 0:
+                raise ValueError(f"{name} must be non-negative and finite")
+        if self.jitter and (self.interval is None or self.jitter >= self.interval):
+            raise ValueError("fixation_reward_jitter must be smaller than fixation_reward_interval")
+        self.rng = rng or random.Random()
+        self.active = False
+        self.next_reward_s = math.inf
+        self.blocked_until_s = -math.inf
+        self.broken_at_s = None
+
+    def poll(self, *, now_s):
+        """Return acquired, broken, waiting, active or unavailable."""
+        if now_s < self.blocked_until_s:
+            return "waiting"
+        status = self.gate.status(now_s=now_s)
+        if status is FIXATION_UNAVAILABLE:
+            return "unavailable"
+        if status is None:
+            if self.active:
+                self.broken_at_s = self.gate.break_perf_s
+                if self.broken_at_s is None:
+                    self.broken_at_s = now_s
+                self.inhibit(now_s=now_s, duration_s=self.timeout)
+                return "broken"
+            return "waiting"
+        if not self.active:
+            self.active = True
+            self.next_reward_s = now_s
+            return "acquired"
+        return "active"
+
+    def take_reward(self, *, now_s):
+        """Consume one due reward; never deliver a backlog of missed rewards."""
+        if not self.active or now_s < self.next_reward_s:
+            return False
+        self.next_reward_s = (
+            math.inf if self.interval is None else
+            now_s + self.interval + self.rng.uniform(-self.jitter, self.jitter)
+        )
+        return True
+
+    def inhibit(self, *, now_s, duration_s):
+        self.active = False
+        self.next_reward_s = math.inf
+        self.blocked_until_s = max(self.blocked_until_s, now_s + duration_s)
+        self.gate.stop(blocking=False)
 
 
 def _positive_finite_setting(value, name):

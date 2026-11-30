@@ -19,6 +19,7 @@ class DOUTPulseEdge:
     requested_perf_ns: int
     actual_perf_ns: int
     pulse_duration_s: Optional[float] = None
+    trial_num: Optional[int] = None
 
     @property
     def requested_perf_s(self):
@@ -365,3 +366,88 @@ class PeriodicDOUTPulseController:
                     if self._failure is None:
                         self._failure = exc
                         self._failed_event.set()
+
+
+class TriggeredDOUTPulseController:
+    """Cancelable reward pulses with all hardware I/O off the display thread.
+
+    Publishing a request or cancellation never waits for an output write.
+    Each request has its own cancellation event, so an old pulse cannot clear
+    a subsequent one. Edges are drained by the presentation thread for logging.
+    """
+
+    def __init__(self, outputs, *, bit):
+        self.outputs = outputs
+        self.bit = outputs.validate_bit(bit)
+        self._requests = queue.SimpleQueue()
+        self._edges = queue.SimpleQueue()
+        self._cancel = None
+        self._thread = None
+        self.failure = None
+
+    def start(self):
+        self.outputs.open()
+        self.outputs.write(self.bit, False)
+        self._thread = threading.Thread(target=self._run, name="fixation-reward", daemon=True)
+        self._thread.start()
+
+    def request(self, *, duration_s, trial_num, delay_s=0):
+        duration_s, delay_s = float(duration_s), float(delay_s)
+        if any(not math.isfinite(v) or v < 0 for v in (duration_s, delay_s)):
+            raise ValueError("Reward duration and delay must be non-negative and finite")
+        self.cancel()
+        if duration_s == 0:
+            return
+        cancel = threading.Event()
+        self._cancel = cancel
+        self._requests.put((duration_s, delay_s, trial_num, cancel))
+
+    def cancel(self):
+        if self._cancel is not None:
+            self._cancel.set()
+            self._cancel = None
+
+    def drain_edges(self):
+        edges = []
+        while True:
+            try:
+                edges.append(self._edges.get_nowait())
+            except queue.Empty:
+                return edges
+
+    def _edge(self, active, index, trial_num, duration_s=None):
+        requested_ns = time.perf_counter_ns()
+        self.outputs.write(self.bit, active)
+        actual_ns = time.perf_counter_ns()
+        self._edges.put(DOUTPulseEdge(
+            active, index, requested_ns, actual_ns, duration_s, trial_num,
+        ))
+        return actual_ns
+
+    def _run(self):
+        index = 0
+        try:
+            while True:
+                request = self._requests.get()
+                if request is None:
+                    return
+                duration, delay, trial, cancel = request
+                if cancel.wait(delay):
+                    continue
+                index += 1
+                try:
+                    onset_ns = self._edge(True, index, trial, duration)
+                    cancel.wait(max(0, duration - (time.perf_counter_ns() - onset_ns) / 1e9))
+                finally:
+                    self._edge(False, index, trial)
+        except BaseException as exc:
+            self.failure = exc
+
+    def stop(self):
+        self.cancel()
+        self._requests.put(None)
+        if self._thread is not None:
+            self._thread.join(timeout=2)
+            if self._thread.is_alive():
+                raise RuntimeError("Triggered DOUT pulse thread did not stop")
+        self.outputs.write(self.bit, False)

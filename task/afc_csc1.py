@@ -481,6 +481,7 @@ def run_task(
     screen_config: Optional[Dict[str, Any]] = None,
     eye_tracking_config=None,
     network_events_config=None,
+    block_context_symbol=None,
 ) -> None:
     utils.set_debug(debug)
     if raspi:
@@ -766,6 +767,7 @@ def run_task(
         session_logs.set_eye_tracking_screen(main_scene_size, rotation)
         utils.configure_sync_bar(
             win, sync_bar, sync_pin=sync_pin, event_logger=logger,
+            block_context_symbol=block_context_symbol,
             session_logs=session_logs, screen_config=screen_config,
             experimenter_preview=experimenter_preview,
             rotation_degrees=software_stimulus_rotation(main_screen.rotation),
@@ -1541,6 +1543,7 @@ def main():
 
     try:
         task_end_status = run_task(
+            block_context_symbol=cfg.get("block_context_symbol"),
             network_events_config=load_network_event_settings(cfg, config_path=args.config),
             eye_tracking_config=load_eye_tracking_settings(cfg),
             colors_tsv=_get("colors_tsv", cfg.get("colors_tsv")),

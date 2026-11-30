@@ -17,12 +17,12 @@ from .eye_tracking_config import CALIBRATION_KEYS
 
 _DISPLAY_TASKS = {
     "active_foraging", "match2cue", "afc_csc1", "afc_trial_sequence",
-    "random_image_sequence", "play_video", "calibrate_eye_tracker",
+    "random_image_sequence", "play_video", "calibrate_eye_tracker", "rsvp",
     "touch_and_hold", "stim_set_gallery",
 }
 _DAQ_TASKS = {
     "active_foraging", "match2cue", "afc_csc1", "play_video",
-    "calibrate_eye_tracker", "touch_and_hold",
+    "calibrate_eye_tracker", "touch_and_hold", "rsvp",
 }
 _TRACKING_TASKS = _DISPLAY_TASKS - {"stim_set_gallery"}
 _OUTPUT_TEST_TASKS = {"pulse_pump", "pulse_buzzer"}

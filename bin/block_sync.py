@@ -52,7 +52,21 @@ def require_eye_acquisition(tracker, message_logger=None, *, screen_config=None,
         return True
 
 
-def configure_task_sync(win, config=None, *, session_logs=None, eye_tracker=None,
+def configure_task_sync(win, config=None, *, block_context_symbol=None, **kwargs):
+    """Complete acquisition setup and the optional context prelude."""
+    from .block_context import show_block_context
+    display = _configure_task_sync(win, config, **kwargs)
+    if block_context_symbol is not None and not show_block_context(
+        win, block_context_symbol, frame_duration_s=kwargs["frame_duration_s"],
+        logger=kwargs["event_logger"], rotation_degrees=kwargs.get("rotation_degrees", 0),
+        preview=kwargs.get("experimenter_preview"),
+    ):
+        from .task_lifecycle import USER_EXIT_CODE
+        raise SystemExit(USER_EXIT_CODE)
+    return display
+
+
+def _configure_task_sync(win, config=None, *, session_logs=None, eye_tracker=None,
                        screen_config=None, **kwargs):
     import atexit
     import datetime as dt

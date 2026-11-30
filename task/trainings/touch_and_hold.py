@@ -48,6 +48,7 @@ def run_task(
     pump_pin=0, pump_pulse_time_seconds=0.275, eye_tracking_config=None,
     sync_bar=None, sync_pin=18,
     network_events_config=None,
+    block_context_symbol=None,
 ):
     state = TouchAndHoldState(
         duration=duration, iti=iti, reward_interval=reward_interval,
@@ -127,6 +128,7 @@ def run_task(
 
         utils.configure_sync_bar(
             win, sync_bar, sync_pin=sync_pin, event_logger=logger,
+            block_context_symbol=block_context_symbol,
             session_logs=logs, screen_config=screen_config,
             experimenter_preview=preview, rotation_degrees=rotation,
             frame_duration_s=frame_duration_s, msg_logger=messages,
@@ -329,6 +331,7 @@ def main():
         initiation = resolve_initiation_config(cfg, require_keys=False)
         daq = cfg.get("daq", {})
         status = run_task(
+            block_context_symbol=cfg.get("block_context_symbol"),
             network_events_config=load_network_event_settings(cfg, config_path=args.config),
             colors_tsv=cfg["colors_tsv"], duration=cfg.get("duration", 5.0), iti=cfg.get("iti", 0.2),
             reward_interval=cfg.get("reward_interval", 1.0), end_on_release=cfg.get("end_on_release", True),

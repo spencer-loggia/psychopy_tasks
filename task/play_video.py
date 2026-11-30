@@ -105,6 +105,7 @@ def run_task(
     video_buffer_megabytes: float = DEFAULT_BUFFER_BYTES / (1024 * 1024),
     eye_tracking_config=None,
     network_events_config=None,
+    block_context_symbol=None,
 ):
     sync_pin = SyncBarConfig.from_mapping(sync_bar, sync_pin=sync_pin).sync_pin
     if isinstance(num_clips, bool) or not isinstance(num_clips, int) or num_clips <= 0:
@@ -753,6 +754,7 @@ def run_task(
 
         utils.configure_sync_bar(
             win, sync_bar, sync_pin=sync_pin, event_logger=logger,
+            block_context_symbol=block_context_symbol,
             session_logs=session_logs, screen_config=screen_config,
             experimenter_preview=experimenter_preview,
             rotation_degrees=main_rotation_deg,
@@ -1069,6 +1071,7 @@ def main():
 
     try:
         stop_reason = run_task(
+            block_context_symbol=cfg.get("block_context_symbol"),
             network_events_config=load_network_event_settings(cfg, config_path=args.config),
             eye_tracking_config=load_eye_tracking_settings(cfg),
             video_files=_get("video_files", []),

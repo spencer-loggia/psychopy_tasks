@@ -1,0 +1,66 @@
+{ 
+  "config_name": "rsvp_fixation_classic",
+  "subject": "test",
+  "n_colors": 36,
+  "n_shapes": 36, 
+  "n_lum_levels": 11,
+  "shapes_tsv": "./task/resources/csc2/shape_definitions.tsv",
+  "colors_tsv": "./task/resources/csc2/mt2_062026_amoledB_colors.tsv",
+  "block_context_symbol": "B",
+
+  "pump_delay_time": 0.0,
+  "pump_pulse_time_seconds": 0.05,
+  "timeout_duration_seconds": 4.0,
+
+
+  "daq": {
+    "address": 0
+  },
+  "pump_pin": 0,
+
+  "seed": null,
+  "output_dir": "./logs",
+  "screens": {
+    "main": null,
+    "experimenter": null
+  },
+  "n": 648,
+
+  "fullscreen": true,
+  "fixation_size": 20,
+  "center_point": [0, 0],
+  "stroke_width": 0.2,
+  "stroke_color": [0, 0, 0],
+  "stroke_linejoin": "round",
+  "stroke_linecap": "round",
+  "image_size": [170, 170],
+  "dot_size": 40,
+  "dot_color": [50, 50, 50],
+  "init_dot_color": [50, 50, 50],
+
+  "fixation_window_radius": 100,
+  "fixation_criteria_s": 0.2,
+  "fixation_reward_interval": 2.0,
+  "fixation_reward_jitter": 0.5,
+  "broken_fixation_timeout": 3.0,
+  
+  "iti": 0.1,
+  "duration": 0.1,
+  "fixed_positions": true,
+  "raspi": true,
+  "touchscreen": true,
+
+  "eye_tracking": {"record_video": true, "enabled": true},
+  "sync_bar": {
+    "sync_pin": 16,
+    "enabled": false,
+    "height": 20,
+    "interval_mean_seconds": 0.75,
+    "interval_variance_seconds": 0.25
+  },
+  "send_network_events": {
+    "enabled": true,
+    "port": 5556
+  }
+
+}

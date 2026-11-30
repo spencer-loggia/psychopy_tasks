@@ -593,6 +593,7 @@ def main() -> None:
             utils.verify_task_window_vblank(win)
         utils.configure_sync_bar(
             win, cfg.get("sync_bar"), sync_pin=cfg.get("sync_pin", 18),
+            block_context_symbol=cfg.get("block_context_symbol"),
             session_logs=logs, screen_config=screen_config,
             event_logger=logs.event_logger, experimenter_preview=preview,
             rotation_degrees=rotation, frame_duration_s=frame_duration_s,

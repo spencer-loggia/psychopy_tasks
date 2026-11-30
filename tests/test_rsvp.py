@@ -355,7 +355,7 @@ def load_rsvp():
 
 class RSVPTaskTests(unittest.TestCase):
     def exercise(self, *, interruption=None, network=False, eye_tracking_enabled=True, config_updates=None,
-                 with_preview=False, live_edits=None, edit_phase="stimulus"):
+                 with_preview=False, live_edits=None, edit_phase="stimulus", manual_source=None):
         task = load_rsvp()
         clock = FakeClock()
         win = Display(clock)
@@ -365,6 +365,18 @@ class RSVPTaskTests(unittest.TestCase):
         )
         preview = Mock()
         preview.poll.return_value = False
+        preview.consume_manual_reward_request.return_value = False
+        manual_sent = False
+        def manual_request():
+            nonlocal manual_sent
+            if not manual_sent and win.scenes and win.scenes[-1] and clock.ns > win.flips[-1] + 20_000_000:
+                manual_sent = True
+                return True
+            return False
+        if manual_source == 'keyboard':
+            task.event.getKeys = lambda *args, **kwargs: ['r'] if manual_request() else []
+        elif manual_source == 'button':
+            preview.consume_manual_reward_request.side_effect = manual_request
         task.ExperimenterPreview = Mock(return_value=preview)
         task.utils.resolve_frame_rate.return_value = (60, 1/60)
         task.utils.make_image_stim_from_array.side_effect = lambda *a, **kw: Stimulus(win, is_image=True, **kw)
@@ -498,6 +510,23 @@ class RSVPTaskTests(unittest.TestCase):
                 gate_factory.assert_not_called()
                 self.assertEqual(gate.mock_calls, [])
         return rows, events, starts, generated, pump, win
+
+    def test_manual_juice_from_keyboard_and_preview_preserves_trial_timing(self):
+        for source in ('keyboard', 'button'):
+            with self.subTest(source=source):
+                rows, events, _, _, pump, _ = self.exercise(
+                    with_preview=source == 'button', manual_source=source,
+                )
+                manual = [m for m in self.last_messages if m['message'].startswith('manual_reward ')]
+                self.assertEqual(len(manual), 1)
+                self.assertIn('trial_num=1 pump_pulse_time=0.01', manual[0]['message'])
+                self.assertEqual([r['completed'] for r in rows], ['1'] * 3)
+                edges = [e for e in events if e['event'] == 'pump_on']
+                self.assertTrue(any(e['task_time_ns'] == manual[0]['task_time_ns'] for e in edges))
+                for row in rows:
+                    visual = [int(e['task_time_ns']) for e in events
+                              if e['trial_num'] == row['trial_num'] and e['event'] in ('option_1_on', 'option_1_off')]
+                    self.assertEqual(visual[1] - visual[0], 100_000_000)
 
     def test_disabled_tracking_starts_on_first_flip_without_fixation_events(self):
         rows, events, starts, generated, pump, win = self.exercise(

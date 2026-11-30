@@ -186,6 +186,7 @@ def run_task(cfg, *, screen_config, config_path=None):
             set_process_cpu_affinity(affinity["main_cpu_affinity"])
 
         def controls():
+            nonlocal reward_busy_until_s
             for edge in pump.drain_edges():
                 logger.log_signal(
                     trial_num=edge.trial_num, event="pump_on" if edge.active else "pump_off",
@@ -196,8 +197,21 @@ def run_task(cfg, *, screen_config, config_path=None):
             if pump.failure is not None:
                 raise RuntimeError("RSVP reward output failed") from pump.failure
             # Let the shared editor consume Escape before the task exit key.
-            if (preview is not None and preview.poll()) or event.getKeys(["escape"]):
+            if preview is not None and preview.poll():
                 raise _ExitRequested
+            keys = event.getKeys(["escape", "r"])
+            if "escape" in keys:
+                raise _ExitRequested
+            manual = "r" in keys
+            if preview is not None:
+                manual = preview.consume_manual_reward_request() or manual
+            now = time.perf_counter()
+            if manual and now >= reward_busy_until_s:
+                trial_num = sequence.current_trial if sequence is not None else None
+                pump.request(duration_s=pulse_s, delay_s=0, trial_num=trial_num)
+                reward_busy_until_s = now + pulse_s
+                messages.log("INFO", f"manual_reward trial_num={trial_num} pump_pulse_time={pulse_s}",
+                             timestamp_perf_s=now)
             return False
 
         def draw(item=None, *, cue=False):
@@ -294,7 +308,8 @@ def run_task(cfg, *, screen_config, config_path=None):
                 logger.log_interaction(trial_num=None,
                                        event="fixation_accepted", timestamp_perf_s=now)
             # A busy acquisition lock is not fresh evidence for a reward.
-            if state in ("active", "acquired") and policy.take_reward(now_s=now):
+            if (state in ("active", "acquired") and now >= reward_busy_until_s
+                    and policy.take_reward(now_s=now)):
                 pump.request(duration_s=pulse_s, delay_s=delay_s,
                              trial_num=sequence.current_trial)
                 reward_busy_until_s = now + delay_s + pulse_s

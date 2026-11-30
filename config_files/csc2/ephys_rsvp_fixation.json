@@ -10,7 +10,7 @@
 
   "pump_delay_time": 0.0,
   "pump_pulse_time_seconds": 0.05,
-  "timeout_duration_seconds": 4.0,
+  "timeout_duration_seconds": 2.0,
 
 
   "daq": {
@@ -40,9 +40,9 @@
 
   "fixation_window_radius": 100,
   "fixation_criteria_s": 0.2,
-  "fixation_reward_interval": 2.0,
+  "fixation_reward_interval": 0.50,
   "fixation_reward_jitter": 0.5,
-  "broken_fixation_timeout": 3.0,
+  "broken_fixation_timeout": 2.0,
   
   "iti": 0.1,
   "duration": 0.1,

@@ -2086,6 +2086,11 @@ for fixation. Changing the interval starts a full new jittered wait without an
 extra reward. A radius edit starts a fresh dwell during acquisition; an already
 accepted fixation continues if fresh gaze remains inside the new window.
 Edits cannot make pump delay plus pulse width overlap the minimum reward interval.
+Press **R** or click the experimenter **Reward** button for an immediate manual
+juice pulse using the current pump duration. Manual rewards can be given without
+fixation, including during a timeout, and are recorded in the message and pump
+event logs. Requests during an existing pulse are ignored; automatic rewards
+wait until that pulse finishes. Editing a setting consumes its own keystrokes.
 
 Breaking fixation blanks the stimulus on the next achievable refresh and
 cancels rewards. `broken_fixation_timeout` (default zero) must expire before the

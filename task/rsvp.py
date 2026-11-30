@@ -27,6 +27,7 @@ from bin.frame_timing import (
     DEFAULT_FLIP_SUBMISSION_LEAD_FRACTION, flip_with_timestamps, validate_requested_durations, wait_until,
 )
 from bin.logger import SessionLogBundle
+from bin.live_settings import reward_settings
 from bin.network_events import load_network_event_settings
 from bin.screen import (
     ExperimenterPreview, describe_screen, load_screen_config, oriented_size, resolve_scene_size,
@@ -94,24 +95,33 @@ def run_task(cfg, *, screen_config, config_path=None):
         **{key: cfg.get(key) for key in ("stroke_width", "stroke_color", "stroke_linejoin", "stroke_linecap")},
     )
     utils.set_debug(cfg.get("debug", False))
-    logs = win = preview = buffer = pump = None
+    logs = win = preview = buffer = pump = live_settings = None
     sequence = None
     current_item = None
     interrupted = None
     timeout_active = False
     timeout_onset = None
     touch_down = False
+    preview_cue = False
+    reward_busy_until_s = -math.inf
     status = "done"
     affinity = build_main_and_worker_affinity_plan(main_core=0)
     try:
         if affinity.get("worker_cpu_affinity"):
             set_process_cpu_affinity(affinity["worker_cpu_affinity"])
+        live_settings = reward_settings(
+            pulse_s, reward_interval=policy.interval,
+            interval_name="fixation_reward_interval", interval_label="Fix interval",
+            interval_margin_s=delay_s + policy.jitter,
+            fixation_window_radius=gate.fixation_window_radius if gate is not None else None,
+        )
         logs = SessionLogBundle(
             output_root=cfg.get("output_dir", "./logs"), task_name="rsvp", config_name=cfg["config_name"],
             behavior_fieldnames=BEHAVIOR_FIELDS, auto_flush=False, eye_tracking_config=eye_settings,
             on_eye_state=gate.observe if gate is not None else None,
             eye_recalibration=gate.recalibration if gate is not None else None,
             network_events_config=load_network_event_settings(cfg, config_path=config_path),
+            live_settings=live_settings,
         )
         logger, messages = logs.event_logger, logs.message_logger
         messages.log("INFO", f"session_start task=rsvp config_name={cfg['config_name']} "
@@ -143,6 +153,7 @@ def run_task(cfg, *, screen_config, config_path=None):
             preview = ExperimenterPreview(
                 experimenter, eye_tracking_shared=logs.eye_tracking_preview,
                 task_label=cfg["config_name"], subject=cfg["subject"], total_trials=n,
+                live_settings=live_settings,
                 preserve_scene_transitions=True,
             )
             utils.verify_task_window_vblank(win)
@@ -184,7 +195,8 @@ def run_task(cfg, *, screen_config, config_path=None):
                 )
             if pump.failure is not None:
                 raise RuntimeError("RSVP reward output failed") from pump.failure
-            if event.getKeys(["escape"]) or (preview is not None and preview.poll()):
+            # Let the shared editor consume Escape before the task exit key.
+            if (preview is not None and preview.poll()) or event.getKeys(["escape"]):
                 raise _ExitRequested
             return False
 
@@ -198,6 +210,8 @@ def run_task(cfg, *, screen_config, config_path=None):
                 item["stimulus"].draw()
 
         def show_preview(item=None, *, cue=False):
+            nonlocal preview_cue
+            preview_cue = cue
             if preview is None:
                 return
             if sequence is not None:
@@ -209,9 +223,20 @@ def run_task(cfg, *, screen_config, config_path=None):
                 images=[] if item is None else [item["preview"]],
                 dots=[dict(pos=center, radius=cfg.get("dot_size", 40) / 2,
                            color=cfg.get("init_dot_color", cfg.get("dot_color", (50, 50, 50))))] if cue else [],
+                circles=[dict(pos=center, radius=gate.fixation_window_radius,
+                              color=(210, 210, 210), line_width=2.0)] if gate is not None else [],
                 fixation_size=cfg.get("fixation_size", 20) if item is None and not cue else 0,
                 fixation_position=center,
             )
+
+        def apply_reward_settings(values, timestamp_ns):
+            now_s = timestamp_ns / 1e9
+            if gate is not None and values["fixation_window_radius"] != gate.fixation_window_radius:
+                if gate.try_set_window_radius(values["fixation_window_radius"], now_s=now_s) is None:
+                    return False
+            if "fixation_reward_interval" in values:
+                policy.set_reward_interval(values["fixation_reward_interval"], now_s=now_s)
+            return True
 
         def interrupt(reason, now_s, timestamp_ns=None):
             nonlocal interrupted
@@ -231,7 +256,7 @@ def run_task(cfg, *, screen_config, config_path=None):
                     f"reacquire_after_task_time_ns={logger.task_time_ns(timestamp_perf_s=policy.blocked_until_s)}")
 
         def poll():
-            nonlocal touch_down, interrupted
+            nonlocal touch_down, interrupted, pulse_s, reward_busy_until_s
             try:
                 controls()
             except _ExitRequested:
@@ -246,10 +271,21 @@ def run_task(cfg, *, screen_config, config_path=None):
             now = time.perf_counter()
             if sample.press_started or (sample.down and not timeout_active and interrupted is None):
                 interrupt("touch", now, sample.timestamp_perf_ns)
+            if interrupted is not None and not timeout_active:
+                return True
+            # Keep settings fixed from trial preparation through stimulus off.
+            # Idle/cue/timeout polls also apply edits, so a too-small window
+            # can be corrected without first acquiring fixation. Never wait
+            # for the preview or acquisition worker, or alter a running pulse.
+            if current_item is None and now >= reward_busy_until_s:
+                old_radius = gate.fixation_window_radius if gate is not None else None
+                values = live_settings.apply_pending(messages, on_apply=apply_reward_settings)
+                pulse_s = values["pump_pulse_time"]
+                if gate is not None and gate.fixation_window_radius != old_radius:
+                    show_preview(cue=preview_cue)
+                now = time.perf_counter()
             if timeout_active:
                 return False
-            if interrupted is not None:
-                return True
             state = policy.poll(now_s=now)
             if state == "broken":
                 interrupt("fixation_broken", now, round(policy.broken_at_s * 1e9))
@@ -261,6 +297,7 @@ def run_task(cfg, *, screen_config, config_path=None):
             if state in ("active", "acquired") and policy.take_reward(now_s=now):
                 pump.request(duration_s=pulse_s, delay_s=delay_s,
                              trial_num=sequence.current_trial)
+                reward_busy_until_s = now + delay_s + pulse_s
             return False
 
         def begin_timeout(blank):
@@ -388,7 +425,10 @@ def run_task(cfg, *, screen_config, config_path=None):
                 poll()
             target = None
             while policy.active and interrupted is None and sequence.completed_trials < n:
+                if poll():
+                    break
                 current_item = prepared[0]
+                current_item["settings"] = live_settings.values
                 completed, offset = sequence.present(current_item, target=target)
                 current_item = None
                 if offset is not None:
@@ -463,6 +503,8 @@ def run_task(cfg, *, screen_config, config_path=None):
                         f"total_trials={sequence.trial_num if sequence else 0} "
                         f"completed_trials={sequence.completed_trials if sequence else 0}")
                     logs.close()
+                elif live_settings is not None:
+                    live_settings.close(None)
                 if affinity.get("current_affinity"):
                     set_process_cpu_affinity(affinity["current_affinity"])
 

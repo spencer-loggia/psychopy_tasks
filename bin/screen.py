@@ -2068,6 +2068,14 @@ def _experimenter_preview_process(
                 autoLog=False,
             )
 
+        context_label = None
+        if payload.get("block_context_symbol"):
+            context_label = visual.TextStim(
+                win, text=payload["block_context_symbol"], pos=box_center,
+                height=min(preview_size) * 0.25, units="pix", color=(1, 1, 1),
+                colorSpace="rgb", autoLog=False,
+            )
+
         highlight_box = None
         highlight_payload = payload.get("highlight_box")
         if isinstance(highlight_payload, dict):
@@ -2107,6 +2115,7 @@ def _experimenter_preview_process(
             "circles": circles,
             **box_layers,
             "fixation": fixation,
+            "context_label": context_label,
             "highlight_box": highlight_box,
             "reward_counts": _normalize_reward_counts(payload.get("reward_counts")),
             "status_counts": _normalize_status_counts(payload.get("status_counts")),
@@ -2614,7 +2623,7 @@ def _experimenter_preview_process(
                             "completed_trials": current_completed_trials,
                         }
                     )
-                    if command_type == "static_scene":
+                    if command_type in ("static_scene", "block_context"):
                         _release_movie()
                         last_bg_rgb = tuple(payload.get("bg_rgb_255", last_bg_rgb))
                         static_scene = _build_static_scene(scene_payload)
@@ -2828,6 +2837,8 @@ def _experimenter_preview_process(
                     status_box.draw()
                 if static_scene["fixation"] is not None:
                     static_scene["fixation"].draw()
+                if static_scene["context_label"] is not None:
+                    static_scene["context_label"].draw()
                 if static_scene["highlight_box"] is not None:
                     static_scene["highlight_box"].draw()
                 static_scene["preview_outline_rect"].draw()
@@ -3381,6 +3392,14 @@ class ExperimenterPreview:
         if highlight_box is not _UNSET:
             payload["highlight_box"] = dict(highlight_box) if highlight_box is not None else None
         self._send(payload)
+
+    def show_block_context(self, symbol, *, bg_rgb_255, main_size) -> None:
+        """Mirror a block's centered symbol (or its blank offset) asynchronously."""
+        self._send({
+            "type": "block_context", "block_context_symbol": symbol,
+            "bg_rgb_255": list(bg_rgb_255), "main_size": list(main_size),
+            "main_rotation_deg": 0, "highlight_box": None,
+        })
 
     def clear_scene(
         self,

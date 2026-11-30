@@ -7,7 +7,8 @@ from bin.logger import option_position_columns, option_position_values
 
 
 BEHAVIOR_FIELDS = [
-    "trial_num", "shape_0", "color_0", "lum_0", "shape_id_0", "color_id_0",
+    "trial_num", "pump_pulse_time", "fixation_window_radius", "fixation_reward_interval",
+    "shape_0", "color_0", "lum_0", "shape_id_0", "color_id_0",
     *option_position_columns(0), "completed", "completed_trials", "outcome",
     "main_display_transition_count", "main_display_transition_misses",
     "main_display_max_transition_error_s",
@@ -112,6 +113,7 @@ class RSVPSequence:
         shape, color, lum = item["metadata"]
         self.behavior.writerow({
             "trial_num": self.trial_num, "completed_trials": self.completed_trials,
+            **item.get("settings", {}),
             "completed": int(completed), "shape_0": shape, "color_0": color, "lum_0": lum,
             "shape_id_0": item["pair"][0], "color_id_0": item["pair"][1],
             **option_position_values([item["position"]]),

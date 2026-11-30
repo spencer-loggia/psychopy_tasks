@@ -2076,6 +2076,17 @@ rewarded. Each reward uses `pump_pulse_time_seconds` and optional
 thread. Pump delay plus pulse width must be shorter than the minimum reward
 interval.
 
+The experimenter screen uses the shared **Pump**, **Fix interval**, and
+**Fix radius** buttons. The interval control is available when
+`fixation_reward_interval` is configured; the radius control and fixation-window
+circle appear when eye tracking is enabled. The circle follows the applied
+radius at `center_point` throughout acquisition, stimulus and grey scenes.
+Confirmed edits apply between presentations and pump pulses, or while waiting
+for fixation. Changing the interval starts a full new jittered wait without an
+extra reward. A radius edit starts a fresh dwell during acquisition; an already
+accepted fixation continues if fresh gaze remains inside the new window.
+Edits cannot make pump delay plus pulse width overlap the minimum reward interval.
+
 Breaking fixation blanks the stimulus on the next achievable refresh and
 cancels rewards. `broken_fixation_timeout` (default zero) must expire before the
 dot reappears and a fresh full fixation can register. A touch, including a short
@@ -2115,13 +2126,16 @@ RSVP follows the active-foraging log split and naming conventions:
   timeouts and timing constants. Each actual presentation gets `trial_loaded`
   (indices and TSV IDs) and `position_assigned` before its onset, followed by
   `main_display_timing`. Timeout diagnostics and final trial counts also live
-  here. Messages are buffered during rapid presentation.
+  here. Shared `live_setting` records retain initial values, confirmations and
+  applications with their timestamps. Messages are buffered during rapid presentation.
 - `behavior_log.tsv`: one row per actual presentation, including interrupted
   attempts. `shape_0`, `color_0`, and `lum_0` have the same zero-based meanings as
   active foraging: shape index, base-color index and luminance-level index in
   TSV order. `shape_id_0` and `color_id_0` retain the actual TSV IDs; the color ID
   identifies the selected color/luminance row. `option_0_x/y` are participant
-  pixels. `completed`, `completed_trials`, `outcome` and the shared
+  pixels. `pump_pulse_time`, `fixation_window_radius` and
+  `fixation_reward_interval` snapshot the settings used for that presentation;
+  inactive settings are blank. `completed`, `completed_trials`, `outcome` and the shared
   `main_display_*` timing summaries describe the attempt. There are no choice,
   reaction-time, reward-level or duplicated onset/offset/duration columns.
 - Network streaming uses the same protocol as active foraging: block identity,
@@ -2138,3 +2152,7 @@ setup/the synchronization start marker and before trials. The symbol respects
 the participant display rotation and logs `block_context_on` and
 `block_context_off`. An omitted, null or empty symbol adds no display interval.
 This applies to RSVP, active foraging and the other visual task entry points.
+The experimenter screen mirrors the symbol in its participant-scene area and
+clears it at the end of the prelude, including in the calibration preview.
+Preview updates remain asynchronous; the participant display and event log
+retain the refresh-locked one-second timing.

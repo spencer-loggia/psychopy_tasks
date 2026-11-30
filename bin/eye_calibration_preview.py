@@ -361,6 +361,10 @@ class EyeCalibrationControls:
             units="pix",
             autoLog=False,
         )
+        self.context_label = visual.TextStim(
+            exp_win, text="", pos=box_center, height=min(box_size) * 0.25,
+            units="pix", color=(1, 1, 1), colorSpace="rgb", autoLog=False,
+        )
         exp_cross = _make_fixation_cross(
             exp_win,
             size=max(
@@ -650,9 +654,7 @@ class EyeCalibrationControls:
             self.dragging = None
         self.last_down = down
 
-    def draw(self, payload):
-        self.bg.draw()
-        self.preview_box.draw()
+    def _draw_subject_scene(self, payload):
         fixation_pos = _fraction_to_preview(
             self.fixation, box_center=self.box_center, box_size=self.box_size,
         )
@@ -697,6 +699,15 @@ class EyeCalibrationControls:
                 point, box_center=self.box_center, box_size=self.box_size,
             )
             self.calibration_dot.draw()
+
+    def draw(self, payload):
+        self.bg.draw()
+        self.preview_box.draw()
+        if payload.get("type") == "block_context":
+            set_preview_text(self.context_label, payload.get("block_context_symbol", ""))
+            self.context_label.draw()
+        else:
+            self._draw_subject_scene(payload)
         self.x_slider.draw()
         self.y_slider.draw()
         for button in (self.reward_button, self.exit_button, self.zero_button):

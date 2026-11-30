@@ -76,6 +76,7 @@ class DotFixationGate:
         self._onset_perf_s = math.inf
         self._first_entry_perf_s = None
         self._last_accepted_sample_s = None
+        self._last_state = None
         self._stable_window = None
         self._stable_anchor = None
         self._stable_session = None
@@ -104,6 +105,7 @@ class DotFixationGate:
             self._onset_perf_s = onset_perf_s
             self._first_entry_perf_s = None
             self._last_accepted_sample_s = None
+            self._last_state = None
             self._accepted_index = None
             self._break_latched = False
             self.break_perf_s = None
@@ -123,6 +125,7 @@ class DotFixationGate:
         with self._lock:
             if not self._windows or state.timestamp_perf_s < self._onset_perf_s:
                 return
+            self._last_state = state
             if self.recalibration is not None:
                 self.recalibration.observe(state)
                 self._calibration = self.recalibration.calibration
@@ -170,6 +173,49 @@ class DotFixationGate:
                     if not self._break_latched:
                         self.break_perf_s = state.timestamp_perf_s
                     self._break_latched = True
+
+    def try_set_window_radius(self, radius, *, now_s):
+        """Apply a live radius without waiting for eye acquisition.
+
+        Pending acquisition needs a fresh dwell. An accepted fixation continues
+        if the latest fresh gaze is inside the new radius; otherwise it breaks
+        at the edit time. A radius edit never clears an already latched loss.
+        """
+        radius = _positive_setting(radius, "fixation_window_radius")
+        if not math.isfinite(now_s):
+            raise ValueError("now_s must be finite")
+        if not self._lock.acquire(blocking=False):
+            return None
+        try:
+            if radius == self.fixation_window_radius:
+                return False
+            self.fixation_window_radius = radius
+            self._onset_perf_s = max(self._onset_perf_s, now_s)
+            for index, window in enumerate(self._windows, start=1):
+                if self._sustained and index == self._accepted_index:
+                    state = self._last_state
+                    position = (
+                        fraction_to_pixels(self._calibration.map_position(*state.smoothed_position), self._screen_size)
+                        if state is not None and state.valid else None
+                    )
+                    inside = (position is not None and 0 <= now_s - state.timestamp_perf_s <= self._max_gap_s
+                              and math.dist(position, self._targets[index - 1]) <= radius + FIXATION_RADIUS_EPSILON_PX)
+                    if not inside and not self._break_latched:
+                        self.break_perf_s = now_s
+                        self._break_latched = True
+                else:
+                    window.clear()
+            if self._accepted_index is None:
+                self._first_entry_perf_s = None
+                self._last_accepted_sample_s = None
+            if self._stable_window is not None:
+                self._stable_window.clear()
+                self._stable_anchor = None
+            if self.recalibration is not None:
+                self.recalibration.reset_history()
+            return True
+        finally:
+            self._lock.release()
 
     def reached_dot_before(self, deadline_perf_s):
         """Read the first valid gaze arrival since dot onset, independently of dwell.
@@ -246,6 +292,7 @@ class DotFixationGate:
             self._first_entry_perf_s = None
             self._last_accepted_sample_s = None
             self._accepted_index = None
+            self._last_state = None
             self._break_latched = False
             self.break_perf_s = None
             self._stable_window = None

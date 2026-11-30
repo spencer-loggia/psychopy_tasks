@@ -136,6 +136,21 @@ class ExperimenterPreviewControlsTests(unittest.TestCase):
         self.assertEqual(circles[0].lineColor, [200 / 127.5 - 1] * 3)
         self.assertIn(("circle", None), drawn)
 
+    def test_context_symbol_is_large_centered_and_removed_before_trials(self):
+        scenes = [dict(type='block_context', main_size=(600, 800), block_context_symbol=symbol)
+                  for symbol in ('B', '')]
+        scenes.append(dict(type='static_scene', main_size=(600, 800), fixation_size=20))
+        _, drawn = self.render(sync_enabled=False, scenes=scenes, preserve_scene_transitions=True,
+                               render_cycles=3)
+        first = [stim for kind, stim in self.frames[1] if kind == 'text' and stim.text == 'B']
+        self.assertEqual(len(first), 1)
+        self.assertEqual(first[0].pos, (0, 0))
+        self.assertEqual(first[0].height, 112.5)
+        self.assertEqual(first[0].color, (1, 1, 1))
+        for frame in self.frames[2:]:
+            self.assertFalse(any(kind == 'text' and stim.text == 'B' for kind, stim in frame))
+        self.assertIn(('text', '+'), drawn)
+
     def test_forwarded_edits_keep_batch_boundaries_and_acknowledge_editor_state(self):
         settings = SettingsModel()
         self.render(sync_enabled=False, settings=settings, key_batches=[

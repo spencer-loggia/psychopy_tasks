@@ -23,6 +23,7 @@ from bin.eye_tracking import EyeCalibration, EyeTrackerState, UARTEyeTrackerConf
 from bin.eye_tracking_config import EyeTrackingSettings, load_eye_tracking_settings
 from bin.fixation_reward import SustainedFixationReward
 from bin.logger import SessionLogBundle
+from bin.live_settings import reward_settings
 from bin.screen import ScreenGeometry
 from task.rsvp_timing import BEHAVIOR_FIELDS, RSVPSequence
 from tests.test_active_foraging_fixation import Display, Stimulus
@@ -39,11 +40,12 @@ class SustainedFixationTests(unittest.TestCase):
         gate.start([(0, 0)], screen_size=(1000, 600), onset_perf_s=0)
         return gate
 
-    def feed(self, gate, start, end, *, valid=True):
+    def feed(self, gate, start, end, *, valid=True, position=(0, 0)):
         for ms in range(start, end + 1, 10):
             gate.observe(EyeTrackerState(
                 timestamp_perf_s=ms / 1000, frame_sequence=ms + 1,
                 camera_time_ns=ms * 1_000_000, valid=valid,
+                x_smooth_px=position[0], y_smooth_px=position[1],
             ))
 
     def test_short_loss_is_latched_only_for_sustained_gates(self):
@@ -139,6 +141,71 @@ class SustainedFixationTests(unittest.TestCase):
         self.assertEqual(policy.poll(now_s=5.1), "acquired")
         self.assertTrue(policy.take_reward(now_s=5.1))
         self.assertFalse(policy.take_reward(now_s=5.2))
+
+    def test_live_interval_starts_a_full_jittered_wait_without_an_extra_reward(self):
+        rng = Mock()
+        rng.uniform.return_value = 0.05
+        policy = SustainedFixationReward(None, fixation_reward_interval=1,
+                                        fixation_reward_jitter=0.1, rng=rng)
+        policy.poll(now_s=0)
+        self.assertTrue(policy.take_reward(now_s=0))
+        policy.set_reward_interval(0.5, now_s=0.2)
+        self.assertAlmostEqual(policy.next_reward_s, 0.75)
+        self.assertFalse(policy.take_reward(now_s=0.74))
+        policy.set_reward_interval(0.5, now_s=0.3)
+        self.assertAlmostEqual(policy.next_reward_s, 0.75)
+        self.assertTrue(policy.take_reward(now_s=0.75))
+        policy.inhibit(now_s=0.8, duration_s=2)
+        policy.set_reward_interval(0.4, now_s=1)
+        self.assertEqual(policy.poll(now_s=2), "waiting")
+        self.assertFalse(policy.take_reward(now_s=2))
+        for invalid in (0, 0.1, float('nan')):
+            with self.subTest(value=invalid), self.assertRaises(ValueError):
+                policy.set_reward_interval(invalid, now_s=2)
+
+    def test_live_radius_requires_new_dwell_only_before_acquisition(self):
+        gate = self.make_gate()
+        self.feed(gate, 0, 80)
+        self.assertTrue(gate.try_set_window_radius(100, now_s=0.08))
+        self.feed(gate, 90, 170, position=(0.08, 0))
+        self.assertIsNone(gate.status(now_s=0.17))
+        self.feed(gate, 180, 200, position=(0.08, 0))
+        policy = SustainedFixationReward(gate, fixation_reward_interval=1)
+        self.assertEqual(policy.poll(now_s=0.2), 'acquired')
+        self.assertTrue(policy.take_reward(now_s=0.2))
+        self.assertTrue(gate.try_set_window_radius(90, now_s=0.2))
+        self.assertEqual(policy.poll(now_s=0.2), 'active')
+        self.assertFalse(policy.take_reward(now_s=0.2))
+        self.assertTrue(gate.try_set_window_radius(50, now_s=0.21))
+        self.assertEqual(policy.poll(now_s=0.21), 'broken')
+        self.assertAlmostEqual(policy.broken_at_s, 0.21)
+
+    def test_live_radius_never_waits_for_acquisition_or_erases_a_latched_break(self):
+        gate = self.make_gate()
+        self.feed(gate, 0, 110)
+        self.assertEqual(gate.status(now_s=0.11), 1)
+        gate._lock.acquire()
+        try:
+            self.assertIsNone(gate.try_set_window_radius(100, now_s=0.11))
+            self.assertEqual(gate.fixation_window_radius, 50)
+        finally:
+            gate._lock.release()
+        self.feed(gate, 120, 120, valid=False)
+        self.assertTrue(gate.try_set_window_radius(100, now_s=0.13))
+        self.assertIsNone(gate.status(now_s=0.13))
+        self.assertEqual(gate.break_perf_s, 0.12)
+
+    def test_live_reward_controls_validate_delay_and_jitter_together(self):
+        settings = reward_settings(0.1, reward_interval=0.5, interval_name='fixation_reward_interval',
+                                   interval_margin_s=0.2, fixation_window_radius=100)
+        self.addCleanup(settings.close, Mock())
+        for name, value in (('pump_pulse_time', 0.3), ('fixation_reward_interval', 0.3),
+                            ('fixation_window_radius', 0), ('fixation_reward_interval', float('inf'))):
+            with self.subTest(name=name, value=value), self.assertRaises(ValueError):
+                settings.request(name, value)
+        settings.request('fixation_reward_interval', 0.6)
+        settings.request('pump_pulse_time', 0.3)
+        self.assertEqual(settings.apply_pending()['pump_pulse_time'], 0.3)
 
 
 class RSVPSequenceTests(unittest.TestCase):
@@ -287,11 +354,18 @@ def load_rsvp():
 
 
 class RSVPTaskTests(unittest.TestCase):
-    def exercise(self, *, interruption=None, network=False, eye_tracking_enabled=True, config_updates=None):
+    def exercise(self, *, interruption=None, network=False, eye_tracking_enabled=True, config_updates=None,
+                 with_preview=False, live_edits=None, edit_phase="stimulus"):
         task = load_rsvp()
         clock = FakeClock()
         win = Display(clock)
-        task.utils.setup_task_window.return_value = (win, ScreenGeometry(0,0,0,800,600,rotation='normal'), None)
+        task.utils.setup_task_window.return_value = (
+            win, ScreenGeometry(0,0,0,800,600,rotation='normal'),
+            ScreenGeometry(1,800,0,800,600) if with_preview else None,
+        )
+        preview = Mock()
+        preview.poll.return_value = False
+        task.ExperimenterPreview = Mock(return_value=preview)
         task.utils.resolve_frame_rate.return_value = (60, 1/60)
         task.utils.make_image_stim_from_array.side_effect = lambda *a, **kw: Stimulus(win, is_image=True, **kw)
         task.utils.make_bg_rect.return_value = Stimulus(win)
@@ -308,6 +382,7 @@ class RSVPTaskTests(unittest.TestCase):
         gate.recalibration = None
         gate.fixation_criteria_s, gate.fixation_window_radius = 0.1, 100
         gate.break_perf_s = None
+        gate.try_set_window_radius.side_effect = lambda radius, **kw: setattr(gate, 'fixation_window_radius', radius) or True
         starts = []
         gate.start.side_effect = lambda *a, **kw: (setattr(gate,'onset',kw['onset_perf_s']), starts.append(kw['onset_perf_s']))
         fired = False
@@ -343,16 +418,31 @@ class RSVPTaskTests(unittest.TestCase):
         cfg.update(config_updates or {})
         real_logs = SessionLogBundle
         fake_network = FakeZMQ()
+        edited = False
+        live_settings = None
+        def preview_poll():
+            nonlocal edited
+            if live_edits and not edited and win.scenes:
+                if ((edit_phase == "stimulus" and win.scenes[-1] and clock.ns > win.flips[-1] + 20_000_000)
+                    or (edit_phase == "cue" and starts and clock.seconds() > starts[0] + 0.02)):
+                    for name, value in live_edits.items():
+                        live_settings.request(name, value)
+                    edited = True
+            return False
+        preview.poll.side_effect = preview_poll
         if network:
             cfg.update(send_network_events=True, source_config_file='config_files/csc2/ephys_rsvp_fixation.json')
         def logs_factory(**kwargs):
+            nonlocal live_settings
+            live_settings = kwargs['live_settings']
             if not eye_tracking_enabled:
                 self.assertIsNone(kwargs['eye_tracking_config'])
                 self.assertIsNone(kwargs['on_eye_state'])
                 self.assertIsNone(kwargs['eye_recalibration'])
             for key in ('eye_tracking_config', 'on_eye_state', 'eye_recalibration'):
                 kwargs.pop(key)
-            return real_logs(**kwargs)
+            with patch.dict(sys.modules, {'zmq': fake_network}):
+                return real_logs(**kwargs)
         space = types.SimpleNamespace(native_svg_mode=False, shapes={1:Path('shape')}, n_colors=1,
             color_id_matrix=np.array([[2]]), n_lum_levels=1, bg=(128,128,128), colors={2:(10,20,30)})
         with tempfile.TemporaryDirectory() as directory, \
@@ -365,7 +455,6 @@ class RSVPTaskTests(unittest.TestCase):
              patch.object(task,'load_eye_tracking_settings', side_effect=lambda cfg:
                           EyeTrackingSettings() if eye_tracking_enabled else load_eye_tracking_settings(cfg)), \
              patch.object(task,'TriggeredDOUTPulseController') as pump_class, \
-             patch.dict(sys.modules, {'zmq': fake_network}), \
              patch.object(task,'build_main_and_worker_affinity_plan',return_value={}):
             cfg['output_dir'] = directory
             pump = pump_class.return_value
@@ -400,6 +489,11 @@ class RSVPTaskTests(unittest.TestCase):
             self.last_messages = list(csv.DictReader(next(Path(directory).rglob('message_log.tsv')).open(),delimiter='\t'))
             self.last_code_library = json.loads(next(Path(directory).rglob('event_code_library.json')).read_text())
             self.last_network = fake_network.messages
+            self.last_live_settings = live_settings
+            self.last_preview = preview
+            self.last_gate = gate
+            if with_preview:
+                self.assertIs(task.ExperimenterPreview.call_args.kwargs['live_settings'], live_settings)
             if not eye_tracking_enabled:
                 gate_factory.assert_not_called()
                 self.assertEqual(gate.mock_calls, [])
@@ -445,6 +539,55 @@ class RSVPTaskTests(unittest.TestCase):
                              for t in reward_onsets))
         self.assertTrue(any(int(timeout['task_time_ns']) + 400_000_000 <= t <= int(resumed['task_time_ns'])
                             for t in reward_onsets))
+
+    def test_preview_edits_apply_between_trials_with_matching_circles_and_audit_logs(self):
+        edits = dict(pump_pulse_time=0.02, fixation_reward_interval=0.12, fixation_window_radius=60)
+        rows, events, starts, _, pump, _ = self.exercise(
+            with_preview=True, live_edits=edits, network=True,
+            config_updates=dict(center_point=[20, -30], fixation_reward_jitter=0.01),
+        )
+        self.assertEqual(len(starts), 1, 'Edits must not restart an accepted fixation')
+        self.assertEqual([r['pump_pulse_time'] for r in rows], ['0.01', '0.02', '0.02'])
+        self.assertEqual([r['fixation_reward_interval'] for r in rows], ['0.3', '0.12', '0.12'])
+        self.assertEqual([r['fixation_window_radius'] for r in rows], ['100.0', '60.0', '60.0'])
+        applied = [m for m in self.last_messages if m['message'].startswith('live_setting ')
+                   and json.loads(m['message'].removeprefix('live_setting '))['phase'] == 'applied']
+        self.assertEqual(len(applied), 3)
+        off1 = next(e for e in events if e['event'] == 'option_1_off' and e['trial_num'] == '1')
+        on2 = next(e for e in events if e['event'] == 'option_1_on' and e['trial_num'] == '2')
+        for row in applied:
+            self.assertGreaterEqual(int(row['task_time_ns']), int(off1['task_time_ns']))
+            self.assertLessEqual(int(row['task_time_ns']), int(on2['task_time_ns']))
+        self.assertEqual({call.kwargs['duration_s'] for call in pump.request.call_args_list}, {0.01, 0.02})
+        self.assertGreaterEqual(len(pump.request_times), 3)
+        self.assertTrue(all(0.11 <= b - a <= 0.14 for a, b in zip(pump.request_times[1:], pump.request_times[2:])))
+        scenes = [call.kwargs for call in self.last_preview.show_static_scene.call_args_list]
+        self.assertEqual(scenes[0]['circles'], [dict(pos=(20, -30), radius=100, color=(210,210,210), line_width=2)])
+        self.assertEqual(scenes[-1]['circles'][0]['radius'], self.last_gate.fixation_window_radius)
+        self.assertEqual(scenes[-1]['circles'][0]['radius'], 60)
+        self.assertTrue(any(s['images'] and s['circles'] for s in scenes))
+        self.assertTrue(any(s['dots'] and s['circles'] for s in scenes))
+        self.assertEqual([m['row'] for m in self.last_network if m['type'] == 'behavior_log'], rows)
+
+    def test_preview_can_edit_radius_while_waiting_for_fixation(self):
+        rows, events, _, _, _, _ = self.exercise(
+            with_preview=True, live_edits=dict(fixation_window_radius=80), edit_phase='cue',
+        )
+        self.assertTrue(all(row['fixation_window_radius'] == '80.0' for row in rows))
+        scenes = [call.kwargs for call in self.last_preview.show_static_scene.call_args_list]
+        self.assertTrue(any(s['dots'] and s['circles'][0]['radius'] == 80 for s in scenes))
+        self.assertEqual(sum(e['event'] == 'option_1_dot' for e in events), 1)
+
+    def test_disabled_tracking_has_reward_controls_without_an_unused_radius(self):
+        rows, _, _, _, _, _ = self.exercise(
+            eye_tracking_enabled=False, with_preview=True,
+            live_edits=dict(pump_pulse_time=0.02, fixation_reward_interval=0.2),
+        )
+        self.assertEqual(set(self.last_live_settings.values), {'pump_pulse_time', 'fixation_reward_interval'})
+        self.assertEqual(rows[-1]['pump_pulse_time'], '0.02')
+        self.assertEqual(rows[-1]['fixation_reward_interval'], '0.2')
+        self.assertEqual(rows[-1]['fixation_window_radius'], '')
+        self.assertTrue(all(not c.kwargs['circles'] for c in self.last_preview.show_static_scene.call_args_list))
 
     def test_completed_and_total_counts_and_timeout_reacquisition(self):
         for interruption in (None, 'touch', 'fixation_broken'):

@@ -66,9 +66,11 @@ class LiveSettings:
         self._closed = False
 
     def _validate_relations(self, values):
-        for smaller, larger in self.less_than:
-            if values[smaller] >= values[larger]:
-                raise ValueError(f"{smaller} must be shorter than {larger}")
+        for smaller, larger, *margin in self.less_than:
+            gap = margin[0] if margin else 0.0
+            if values[smaller] + gap >= values[larger]:
+                extra = f" plus {gap:g} s" if gap else ""
+                raise ValueError(f"{smaller}{extra} must be shorter than {larger}")
 
     @property
     def values(self):
@@ -196,18 +198,22 @@ class LiveSettings:
 
 def reward_settings(pulse_s, *, allow_zero=True, maximum_s=None, reward_interval=None,
                     fixation_radius=None, fixation_window_radius=None, boundary="trial",
-                    interval_label="Reward interval"):
+                    interval_label="Reward interval", interval_name="reward_interval",
+                    interval_margin_s=0.0):
     """Common reward specs; other tasks can construct LiveSettings directly."""
+    interval_margin_s = float(interval_margin_s)
+    if not math.isfinite(interval_margin_s) or interval_margin_s < 0:
+        raise ValueError("Reward interval margin must be non-negative and finite")
     specs = [SettingSpec("pump_pulse_time", "Pump", "Pump pulse duration (seconds)", "s",
                          allow_minimum=allow_zero,
                          maximum=maximum_s if reward_interval is None else None)]
     initial = {"pump_pulse_time": pulse_s}
     relations = []
     if reward_interval is not None:
-        specs.append(SettingSpec("reward_interval", interval_label, f"{interval_label} (seconds)", "s",
+        specs.append(SettingSpec(interval_name, interval_label, f"{interval_label} (seconds)", "s",
                                  allow_minimum=False))
-        initial["reward_interval"] = reward_interval
-        relations.append(("pump_pulse_time", "reward_interval"))
+        initial[interval_name] = reward_interval
+        relations.append(("pump_pulse_time", interval_name, interval_margin_s))
     if fixation_radius is not None:
         specs.append(SettingSpec("fixation_radius", "Fix radius", "Fixation radius (screen fraction)",
                                  "frac", allow_minimum=False))

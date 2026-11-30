@@ -71,6 +71,16 @@ class SustainedFixationReward:
         )
         return True
 
+    def set_reward_interval(self, interval_s, *, now_s):
+        """Start a full new interval on an edit, without re-awarding acquisition."""
+        interval_s = _positive_finite_setting(interval_s, "fixation_reward_interval")
+        if self.jitter >= interval_s:
+            raise ValueError("fixation_reward_jitter must be smaller than fixation_reward_interval")
+        if interval_s != self.interval:
+            self.interval = interval_s
+            if self.active:
+                self.next_reward_s = now_s + interval_s + self.rng.uniform(-self.jitter, self.jitter)
+
     def inhibit(self, *, now_s, duration_s):
         self.active = False
         self.next_reward_s = math.inf

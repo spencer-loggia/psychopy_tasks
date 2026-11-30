@@ -136,6 +136,21 @@ class EyeCalibrationPreviewTests(unittest.TestCase):
         mouse.getPressed.return_value = (True, False, False)
         controls.poll_controls()
 
+    def test_block_context_replaces_calibration_scene_until_the_task_resumes(self):
+        controls, _, _ = self.make_controls()
+        with patch.object(self.renderer, '_draw_fixation_cross') as cross:
+            controls.draw(dict(type='block_context', block_context_symbol='C'))
+            self.assertEqual(controls.context_label.text, 'C')
+            self.assertEqual(controls.context_label.pos, controls.box_center)
+            self.assertEqual(controls.context_label.height, min(controls.box_size) * 0.25)
+            controls.context_label.draw.assert_called_once()
+            cross.assert_not_called()
+            controls.draw(dict(type='block_context', block_context_symbol=''))
+            self.assertEqual(controls.context_label.text, '')
+            cross.assert_not_called()
+            controls.draw({})
+            cross.assert_called_once()
+
     def test_shared_pump_editor_consumes_escape_and_keypad_target_commands(self):
         pump_control = PumpPulseControl(0.25, maximum_s=2, boundary="reward")
         controls, shared, mouse = self.make_controls(pump_control=pump_control)

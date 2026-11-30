@@ -1,6 +1,7 @@
 """Offset drift correction must not alter fixation timing or the fitted map."""
 
 from dataclasses import asdict, replace
+from itertools import product
 import csv
 import json
 from pathlib import Path
@@ -16,13 +17,14 @@ from bin.task_eye_tracking import read_preview_gaze
 
 
 class AutomaticRecalibrationTests(unittest.TestCase):
-    def make_gate(self, *, enabled=True, criteria=0.1, calibration=None, fallback=False):
+    def make_gate(self, *, enabled=True, criteria=0.1, calibration=None, fallback=False, sustained=False):
         settings = EyeTrackingSettings(
             calibration=calibration or EyeCalibration(x_scale=1, y_scale=1),
             uart=UARTEyeTrackerConfig(max_sample_age_s=0.04),
             automatic_recalibration=enabled,
         )
-        gate = DotFixationGate(settings, fixation_criteria_s=criteria, fixation_window_radius=100)
+        gate = DotFixationGate(settings, fixation_criteria_s=criteria, fixation_window_radius=100,
+                               sustained=sustained)
         gate.start(((200, -100),), screen_size=(1000, 1000), onset_perf_s=1, allow_unaccepted_recalibration=fallback)
         return settings, gate
 
@@ -96,6 +98,39 @@ class AutomaticRecalibrationTests(unittest.TestCase):
         self.assertEqual(gate.status(now_s=1.1), 1)
         self.assertIsNone(gate.recalibration)
         self.assertEqual(settings.calibration.x_offset, 0)
+
+    def test_top_level_flag_and_explicit_eye_tracking_override(self):
+        cfg = {"eye_tracking": {"enabled": True}, **asdict(EyeCalibration()),
+               "automatic_recalibration": True}
+        self.assertTrue(load_eye_tracking_settings(cfg).automatic_recalibration)
+        cfg['eye_tracking']['automatic_recalibration'] = False
+        self.assertFalse(load_eye_tracking_settings(cfg).automatic_recalibration)
+        del cfg['eye_tracking']['automatic_recalibration']
+        for invalid in (1, 'true', None):
+            cfg['automatic_recalibration'] = invalid
+            with self.subTest(value=invalid), self.assertRaisesRegex(ValueError, 'automatic_recalibration'):
+                load_eye_tracking_settings(cfg)
+        cfg['automatic_recalibration'] = True
+        cfg['eye_tracking']['enabled'] = False
+        with self.assertRaisesRegex(ValueError, 'requires eye_tracking.enabled=true'):
+            load_eye_tracking_settings(cfg)
+
+    def test_rsvp_requires_accepted_fixation_and_corrects_only_once_per_bout(self):
+        _, gate = self.make_gate(sustained=True)
+        self.feed(gate, end=1200, position=(.5, .2))
+        self.assertIsNone(gate.status(now_s=1.2))
+        self.assertEqual(gate.recalibration.update_count, 0)
+        self.feed(gate, start=1210, end=1300)
+        self.assertIsNone(gate.status(now_s=1.3))
+        self.assertEqual(gate.recalibration.update_count, 0)
+        self.feed(gate, start=1310, end=1320)
+        self.assertEqual(gate.status(now_s=1.32), 1)
+        self.assertAlmostEqual(gate.recalibration.calibration.x_offset, -.001)
+        self.assertAlmostEqual(gate.recalibration.calibration.y_offset, .001)
+        for ms in range(1330, 2001, 10):
+            gate.observe(self.state(ms))
+            self.assertEqual(gate.status(now_s=ms / 1000), 1)
+        self.assertEqual(gate.recalibration.update_count, 1)
 
     def test_uses_sample_50_ms_before_actual_acceptance(self):
         settings, gate = self.make_gate()
@@ -188,9 +223,9 @@ class AutomaticRecalibrationTests(unittest.TestCase):
         self.assertFalse(gate.recalibration._history)
 
     def test_close_saves_once_and_gaze_preview_csv_share_updated_mapping(self):
-        for stop_error in (None, OSError("STOP failed")):
-            with self.subTest(stop_error=stop_error), tempfile.TemporaryDirectory() as tmp:
-                settings, gate = self.make_gate()
+        for task_name, stop_error in product(('active_foraging', 'rsvp'), (None, OSError("STOP failed"))):
+            with self.subTest(task=task_name, stop_error=stop_error), tempfile.TemporaryDirectory() as tmp:
+                settings, gate = self.make_gate(sustained=task_name == 'rsvp')
                 settings = replace(settings, calibration_metadata={"custom_metadata": "preserved"})
                 tracker = Mock()
                 tracker.stop.side_effect = stop_error
@@ -198,7 +233,7 @@ class AutomaticRecalibrationTests(unittest.TestCase):
                     "bin.eye_tracker_warnings.show_eye_tracker_warning"
                 ):
                     logs = SessionLogBundle(
-                        output_root=tmp, task_name="active_foraging", config_name="recalibration",
+                        output_root=tmp, task_name=task_name, config_name="recalibration",
                         eye_tracking_config=settings, on_eye_state=gate.observe,
                         eye_recalibration=gate.recalibration,
                     )

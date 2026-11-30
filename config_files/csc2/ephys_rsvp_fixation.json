@@ -43,6 +43,7 @@
   "fixation_reward_interval": 0.50,
   "fixation_reward_jitter": 0.25,
   "broken_fixation_timeout": 2.0,
+  "automatic_recalibration": true,
   
   "iti": 0.1,
   "duration": 0.1,

@@ -1,6 +1,7 @@
 """Simulated-clock coverage for RSVP counts, interrupts and reward scheduling."""
 
 import csv
+from dataclasses import asdict
 import importlib.util
 import json
 import math
@@ -440,7 +441,7 @@ def load_rsvp():
 class RSVPTaskTests(unittest.TestCase):
     def exercise(self, *, interruption=None, network=False, eye_tracking_enabled=True, config_updates=None,
                  with_preview=False, live_edits=None, edit_phase="stimulus", manual_source=None,
-                 gaze_delay_s=None, gaze_break_phase=None):
+                 gaze_delay_s=None, gaze_break_phase=None, gaze_position=(0, 0)):
         task = load_rsvp()
         clock = FakeClock()
         win = Display(clock)
@@ -510,6 +511,7 @@ class RSVPTaskTests(unittest.TestCase):
                     timestamp_perf_s=next_sample_ns / 1e9, frame_sequence=next_sample_ns // 10_000_000,
                     camera_time_ns=next_sample_ns, valid=not lose_fixation,
                     rejection_reason='blink' if lose_fixation else None,
+                    x_smooth_px=gaze_position[0], y_smooth_px=gaze_position[1],
                 ))
                 next_sample_ns += 10_000_000
         def make_gate(settings, **kwargs):
@@ -567,6 +569,8 @@ class RSVPTaskTests(unittest.TestCase):
             nonlocal live_settings, observed
             live_settings = kwargs['live_settings']
             observed = kwargs['on_eye_state']
+            if eye_tracking_enabled:
+                self.assertIs(kwargs['eye_recalibration'], gate.recalibration)
             if not eye_tracking_enabled:
                 self.assertIsNone(kwargs['eye_tracking_config'])
                 self.assertIsNone(kwargs['on_eye_state'])
@@ -585,7 +589,7 @@ class RSVPTaskTests(unittest.TestCase):
              patch.object(task,'DotFixationGate',side_effect=make_gate) as gate_factory, \
              patch.object(task,'load_afc_stimulus_space',return_value=space), \
              patch.object(task,'load_eye_tracking_settings', side_effect=lambda cfg:
-                          EyeTrackingSettings() if eye_tracking_enabled else load_eye_tracking_settings(cfg)), \
+                          load_eye_tracking_settings({**asdict(EyeCalibration()), **cfg})), \
              patch.object(task,'TriggeredDOUTPulseController') as pump_class, \
              patch.object(task,'build_main_and_worker_affinity_plan',return_value={}):
             cfg['output_dir'] = directory
@@ -646,6 +650,26 @@ class RSVPTaskTests(unittest.TestCase):
             flips = [int(e['task_time_ns']) for e in events if e['trial_num'] == str(trial)
                      and e['event'] in ('option_1_on', 'option_1_off')]
             self.assertEqual(flips[1] - flips[0], 100_000_000)
+
+    def test_recalibration_config_corrects_once_per_accepted_acquisition(self):
+        for interruption in (None, 'grey'):
+            with self.subTest(interruption=interruption):
+                rows, events, starts, _, _, _ = self.exercise(
+                    gaze_delay_s=0.02, gaze_break_phase=interruption, gaze_position=(.02, -.02),
+                    config_updates=dict(n=8, automatic_recalibration=True, x_scale=1, y_scale=1),
+                )
+                expected = 1 if interruption is None else 2
+                recalibration = self.last_gate.recalibration
+                self.assertEqual(len(starts), expected)
+                self.assertEqual(recalibration.update_count, expected)
+                self.assertEqual(sum(e['event'] == 'fixation_accepted' for e in events), expected)
+                self.assertEqual(sum(int(row['completed']) for row in rows), 8)
+                offset = .001 if expected == 1 else .00195
+                self.assertAlmostEqual(recalibration.calibration.x_offset, -offset)
+                self.assertAlmostEqual(recalibration.calibration.y_offset, offset)
+                settings = json.loads(next(m['message'].removeprefix('rsvp_settings ')
+                    for m in self.last_messages if m['message'].startswith('rsvp_settings ')))
+                self.assertTrue(settings['gate']['automatic_recalibration'])
 
     def test_real_detector_reacquires_only_after_loss_during_stimulus_or_grey(self):
         for phase in ('stimulus', 'grey'):

@@ -154,7 +154,8 @@ def run_task(cfg, *, screen_config, config_path=None):
                 experimenter, eye_tracking_shared=logs.eye_tracking_preview,
                 task_label=cfg["config_name"], subject=cfg["subject"], total_trials=n,
                 live_settings=live_settings,
-                preserve_scene_transitions=True,
+                # RSVP can outpace the preview; keep only the newest scene.
+                preserve_scene_transitions=False,
             )
             utils.verify_task_window_vblank(win)
         background = utils.make_bg_rect(win, space.bg)
@@ -377,6 +378,7 @@ def run_task(cfg, *, screen_config, config_path=None):
                     "initial_fixation_window_radius_px": gate.fixation_window_radius,
                     "max_sample_age_s": eye_settings.uart.max_sample_age_s,
                     "broken_fixation_timeout": policy.timeout,
+                    "automatic_recalibration": eye_settings.automatic_recalibration,
                 } if gate is not None else {}),
             },
             "presentation": {
@@ -426,7 +428,10 @@ def run_task(cfg, *, screen_config, config_path=None):
             if gate is not None:
                 draw(cue=True)
                 cue_on = flip_with_timestamps(win)
-                gate.start([center], screen_size=scene_size, onset_perf_s=cue_on.actual_perf_s)
+                gate.start(
+                    [center], screen_size=scene_size, onset_perf_s=cue_on.actual_perf_s,
+                    allow_unaccepted_recalibration=False,
+                )
                 logger.log_frame_flip(
                     trial_num=None, event="option_1_dot",
                     timestamp_perf_ns=cue_on.actual_perf_ns, requested_timestamp_perf_ns=cue_on.requested_perf_ns,

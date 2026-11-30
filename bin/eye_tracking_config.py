@@ -79,7 +79,8 @@ def load_eye_tracking_settings(cfg, *, for_calibration=False):
         if "record_video" in section else None
     )
     automatic_recalibration = _boolean(
-        section.get("automatic_recalibration", False), "eye_tracking.automatic_recalibration"
+        section.get("automatic_recalibration", cfg.get("automatic_recalibration", False)),
+        "eye_tracking.automatic_recalibration" if "automatic_recalibration" in section else "automatic_recalibration",
     )
     if automatic_recalibration and not enabled:
         raise ValueError("automatic_recalibration requires eye_tracking.enabled=true")

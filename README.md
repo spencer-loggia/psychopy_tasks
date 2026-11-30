@@ -1551,6 +1551,9 @@ Automatic offset recalibration is optional and defaults to `false`:
 }
 ```
 
+The top-level `automatic_recalibration` flag is also accepted. An explicit
+`eye_tracking.automatic_recalibration` value takes precedence when both are set.
+
 It requires enabled, calibrated eye tracking and takes effect at accepted pre-stimulus
 dot fixations (`wait_for_saccade_on_dot` in active foraging). Other tasks using the shared
 dot gate can use the same setting; tasks without that gate make no automatic corrections.
@@ -2071,6 +2074,14 @@ Both visual durations must be positive; each occupies at least one refresh.
 Visual durations use the shared refresh-locked scheduler; requested and actual
 onset/offset times and missed-transition measurements are logged.
 
+With `automatic_recalibration=true`, RSVP makes one offset correction when
+fixation is accepted on the acquisition dot. It uses the shared 50 ms lookback
+and 5% correction toward the target, retaining gains and polynomial terms.
+Unaccepted fixation never triggers recalibration. The ongoing stimulus–grey
+sequence adds no corrections; a fresh acquisition after an interruption permits
+another correction. Updated mappings reach the gaze preview and eye log, and
+are saved in the block's `calibration.json` on exit, as in active foraging.
+
 During sustained fixation, subsequent rewards are scheduled every
 `fixation_reward_interval + uniform(-fixation_reward_jitter, fixation_reward_jitter)`
 seconds. Jitter defaults to zero; without an interval, only acquisition is
@@ -2110,7 +2121,9 @@ increments `trial_num`, including interrupted presentations. `behavior_log.tsv`
 records total attempts via `trial_num`, cumulative `completed_trials`, outcome,
 shape/color/luminance identity and position. Exact presentation times belong in
 the event log.
-The preview shows attempts and completed progress separately. All initial
+The preview shows attempts and completed progress separately. At each redraw it
+uses the newest available scene, dropping missed stimulus/grey updates so it
+does not accumulate a backlog of past trials. All initial
 stimuli and GPU textures are prepared before the block cue; replacements for
 interrupted attempts are prepared during timeouts, keeping preparation out of
 the rapid presentation sequence. Preloading memory therefore scales with `n`.

@@ -32,6 +32,25 @@ from tests.test_network_events import FakeZMQ
 
 
 class SustainedFixationTests(unittest.TestCase):
+    def test_example_config_reward_schedule_can_start_without_overlapping_pulses(self):
+        cfg = json.loads(Path('config_files/csc2/ephys_rsvp_fixation.json').read_text())
+        policy = SustainedFixationReward(
+            None, fixation_reward_interval=cfg.get('fixation_reward_interval'),
+            fixation_reward_jitter=cfg.get('fixation_reward_jitter'),
+            broken_fixation_timeout=cfg.get('broken_fixation_timeout'),
+        )
+        settings = reward_settings(
+            cfg['pump_pulse_time_seconds'], reward_interval=policy.interval,
+            interval_name='fixation_reward_interval',
+            interval_margin_s=cfg.get('pump_delay_time', 0) + policy.jitter,
+            fixation_window_radius=cfg['fixation_window_radius'],
+        )
+        self.addCleanup(settings.close, Mock())
+        self.assertEqual(policy.poll(now_s=0), 'acquired')
+        self.assertTrue(policy.take_reward(now_s=0))
+        self.assertGreater(policy.next_reward_s,
+                           cfg.get('pump_delay_time', 0) + cfg['pump_pulse_time_seconds'])
+
     def make_gate(self, sustained=True):
         gate = DotFixationGate(EyeTrackingSettings(
             calibration=EyeCalibration(x_scale=1, y_scale=1),

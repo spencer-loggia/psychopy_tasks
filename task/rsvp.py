@@ -50,8 +50,6 @@ def run_task(cfg, *, screen_config, config_path=None):
     if cfg.get("fixed_positions", True) is not True:
         raise ValueError("RSVP currently requires fixed_positions=true")
     eye_settings = load_eye_tracking_settings(cfg)
-    if eye_settings is None:
-        raise ValueError("RSVP requires eye_tracking.enabled=true")
     n = cfg["n"]
     duration, iti = float(cfg["duration"]), float(cfg["iti"])
     pulse_s = float(cfg.get("pump_pulse_time_seconds", 0.08))
@@ -71,11 +69,11 @@ def run_task(cfg, *, screen_config, config_path=None):
     gate = DotFixationGate(
         eye_settings, fixation_criteria_s=cfg.get("fixation_criteria_s", 0.2),
         fixation_window_radius=cfg.get("fixation_window_radius", 100), sustained=True,
-    )
+    ) if eye_settings is not None else None
     policy = SustainedFixationReward(
         gate, fixation_reward_interval=cfg.get("fixation_reward_interval"),
         fixation_reward_jitter=cfg.get("fixation_reward_jitter"),
-        broken_fixation_timeout=cfg.get("broken_fixation_timeout"),
+        broken_fixation_timeout=cfg.get("broken_fixation_timeout") if gate is not None else None,
         rng=random.Random(cfg.get("seed")),
     )
     if policy.interval is not None and delay_s + pulse_s >= policy.interval - policy.jitter:
@@ -111,7 +109,8 @@ def run_task(cfg, *, screen_config, config_path=None):
         logs = SessionLogBundle(
             output_root=cfg.get("output_dir", "./logs"), task_name="rsvp", config_name=cfg["config_name"],
             behavior_fieldnames=BEHAVIOR_FIELDS, auto_flush=False, eye_tracking_config=eye_settings,
-            on_eye_state=gate.observe, eye_recalibration=gate.recalibration,
+            on_eye_state=gate.observe if gate is not None else None,
+            eye_recalibration=gate.recalibration if gate is not None else None,
             network_events_config=load_network_event_settings(cfg, config_path=config_path),
         )
         logger, messages = logs.event_logger, logs.message_logger
@@ -157,7 +156,7 @@ def run_task(cfg, *, screen_config, config_path=None):
             fillColor=cfg.get("init_dot_color", cfg.get("dot_color", (50, 50, 50))),
             lineColor=cfg.get("init_dot_color", cfg.get("dot_color", (50, 50, 50))),
             colorSpace="rgb255", autoLog=False,
-        )
+        ) if gate is not None else None
         mouse = MousePressTracker(event.Mouse(win=win, visible=not cfg.get("touchscreen", False)))
         mouse.reset()
         daq = cfg.get("daq", {})
@@ -255,7 +254,7 @@ def run_task(cfg, *, screen_config, config_path=None):
             if state == "broken":
                 interrupt("fixation_broken", now, round(policy.broken_at_s * 1e9))
                 return True
-            if state == "acquired":
+            if state == "acquired" and gate is not None:
                 logger.log_interaction(trial_num=None,
                                        event="fixation_accepted", timestamp_perf_s=now)
             # A busy acquisition lock is not fresh evidence for a reward.
@@ -320,16 +319,22 @@ def run_task(cfg, *, screen_config, config_path=None):
                 **{key: cfg.get(key) for key in ("stroke_width", "stroke_color", "stroke_linejoin", "stroke_linecap")},
             },
             "gate": {
-                "fixation_criteria_s": gate.fixation_criteria_s,
-                "initial_fixation_window_radius_px": gate.fixation_window_radius,
-                "max_sample_age_s": eye_settings.uart.max_sample_age_s,
-                "broken_fixation_timeout": policy.timeout,
+                "eye_tracking_enabled": gate is not None,
+                **({
+                    "fixation_criteria_s": gate.fixation_criteria_s,
+                    "initial_fixation_window_radius_px": gate.fixation_window_radius,
+                    "max_sample_age_s": eye_settings.uart.max_sample_age_s,
+                    "broken_fixation_timeout": policy.timeout,
+                } if gate is not None else {}),
             },
             "presentation": {
                 "n_trials": n, "duration_s": duration, "iti_s": iti,
                 "fixed_positions": True, "center_point": center,
-                "fixation_size": cfg.get("fixation_size", 20), "dot_size": cfg.get("dot_size", 40),
-                "init_dot_color": cfg.get("init_dot_color", cfg.get("dot_color", (50, 50, 50))),
+                "fixation_size": cfg.get("fixation_size", 20),
+                **({
+                    "dot_size": cfg.get("dot_size", 40),
+                    "init_dot_color": cfg.get("init_dot_color", cfg.get("dot_color", (50, 50, 50))),
+                } if gate is not None else {}),
                 "block_context_symbol": cfg.get("block_context_symbol"),
                 "timeout_duration_seconds": touch_timeout,
             },
@@ -343,8 +348,10 @@ def run_task(cfg, *, screen_config, config_path=None):
             )},
             "implementation": {
                 "input_poll_interval_s": AFC_INPUT_POLL_INTERVAL_S,
-                "fixation_accept_fraction": FIXATION_ACCEPT_FRACTION,
-                "fixation_radius_epsilon_px": FIXATION_RADIUS_EPSILON_PX,
+                **({
+                    "fixation_accept_fraction": FIXATION_ACCEPT_FRACTION,
+                    "fixation_radius_epsilon_px": FIXATION_RADIUS_EPSILON_PX,
+                } if gate is not None else {}),
                 "flip_submission_lead_fraction": DEFAULT_FLIP_SUBMISSION_LEAD_FRACTION,
             },
         }, sort_keys=True, separators=(",", ":")))
@@ -364,16 +371,21 @@ def run_task(cfg, *, screen_config, config_path=None):
             timeout_onset = None
             sequence.current_trial = None
             offset = None
-            draw(cue=True)
-            cue_on = flip_with_timestamps(win)
-            gate.start([center], screen_size=scene_size, onset_perf_s=cue_on.actual_perf_s)
-            logger.log_frame_flip(
-                trial_num=None, event="option_1_dot",
-                timestamp_perf_ns=cue_on.actual_perf_ns, requested_timestamp_perf_ns=cue_on.requested_perf_ns,
-            )
-            show_preview(cue=True)
-            while not policy.active and interrupted is None:
-                wait_until(time.perf_counter() + AFC_INPUT_POLL_INTERVAL_S, poll_callback=poll)
+            if gate is not None:
+                draw(cue=True)
+                cue_on = flip_with_timestamps(win)
+                gate.start([center], screen_size=scene_size, onset_perf_s=cue_on.actual_perf_s)
+                logger.log_frame_flip(
+                    trial_num=None, event="option_1_dot",
+                    timestamp_perf_ns=cue_on.actual_perf_ns, requested_timestamp_perf_ns=cue_on.requested_perf_ns,
+                )
+                show_preview(cue=True)
+                while not policy.active and interrupted is None:
+                    wait_until(time.perf_counter() + AFC_INPUT_POLL_INTERVAL_S, poll_callback=poll)
+            else:
+                # Check touch/exit first, then start the normal reward schedule
+                # immediately, without a cue flip or fixation dwell.
+                poll()
             target = None
             while policy.active and interrupted is None and sequence.completed_trials < n:
                 current_item = prepared[0]
@@ -422,7 +434,8 @@ def run_task(cfg, *, screen_config, config_path=None):
             logs.message_logger.log("ERROR", f"task_failed error={type(exc).__name__}: {exc}")
         raise
     finally:
-        gate.stop()
+        if gate is not None:
+            gate.stop()
         try:
             if pump is not None:
                 pump.stop()

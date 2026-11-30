@@ -20,7 +20,7 @@ from bin.afc_stimuli import generate_sampled_trial, load_afc_stimulus_space
 from bin.daqc2_outputs import DOUTPulseEdge, TriggeredDOUTPulseController
 from bin.dot_fixation import DotFixationGate, FIXATION_UNAVAILABLE
 from bin.eye_tracking import EyeCalibration, EyeTrackerState, UARTEyeTrackerConfig
-from bin.eye_tracking_config import EyeTrackingSettings
+from bin.eye_tracking_config import EyeTrackingSettings, load_eye_tracking_settings
 from bin.fixation_reward import SustainedFixationReward
 from bin.logger import SessionLogBundle
 from bin.screen import ScreenGeometry
@@ -125,6 +125,20 @@ class SustainedFixationTests(unittest.TestCase):
             gate._lock.release()
         gate.start([(0, 0)], screen_size=(1000, 600), onset_perf_s=3.12)
         self.assertEqual(policy.poll(now_s=3.12), "waiting")
+
+    def test_missing_gate_accepts_immediately_but_respects_touch_timeouts(self):
+        policy = SustainedFixationReward(None, fixation_reward_interval=1)
+        self.assertEqual(policy.poll(now_s=0), "acquired")
+        self.assertTrue(policy.take_reward(now_s=0))
+        self.assertEqual(policy.poll(now_s=0.5), "active")
+        self.assertFalse(policy.take_reward(now_s=0.5))
+        self.assertTrue(policy.take_reward(now_s=1))
+        policy.inhibit(now_s=1.1, duration_s=4)
+        self.assertEqual(policy.poll(now_s=5), "waiting")
+        self.assertFalse(policy.take_reward(now_s=5))
+        self.assertEqual(policy.poll(now_s=5.1), "acquired")
+        self.assertTrue(policy.take_reward(now_s=5.1))
+        self.assertFalse(policy.take_reward(now_s=5.2))
 
 
 class RSVPSequenceTests(unittest.TestCase):
@@ -273,7 +287,7 @@ def load_rsvp():
 
 
 class RSVPTaskTests(unittest.TestCase):
-    def exercise(self, *, interruption=None, network=False):
+    def exercise(self, *, interruption=None, network=False, eye_tracking_enabled=True, config_updates=None):
         task = load_rsvp()
         clock = FakeClock()
         win = Display(clock)
@@ -310,6 +324,8 @@ class RSVPTaskTests(unittest.TestCase):
         def mouse_poll():
             nonlocal fired
             press = interruption == 'touch' and not fired and win.scenes and bool(win.scenes[-1]) and clock.seconds() > gate.onset + 0.15
+            if not eye_tracking_enabled and interruption == 'touch' and not fired:
+                press = bool(win.scenes and win.scenes[-1]) and clock.ns > win.flips[0] + 50_000_000
             if interruption == 'touch_waiting' and not fired:
                 press = gate.onset + 0.02 < clock.seconds() < gate.onset + 0.1
             if interruption == 'touch_iti' and not fired:
@@ -321,13 +337,19 @@ class RSVPTaskTests(unittest.TestCase):
         cfg = dict(config_name='test', subject='Test', n=3, duration=0.1, iti=0.1,
             image_size=[20,20], shapes_tsv='shapes', colors_tsv='colors', n_shapes=1,n_colors=1,n_lum_levels=1,
             fixation_reward_interval=0.3, fixation_reward_jitter=0.05, broken_fixation_timeout=0.3,
-            timeout_duration_seconds=0.4, pump_pulse_time_seconds=0.01, eye_tracking={'enabled':True})
+            timeout_duration_seconds=0.4, pump_pulse_time_seconds=0.01,
+            eye_tracking={'enabled':eye_tracking_enabled})
         cfg['seed'] = 17
+        cfg.update(config_updates or {})
         real_logs = SessionLogBundle
         fake_network = FakeZMQ()
         if network:
             cfg.update(send_network_events=True, source_config_file='config_files/csc2/ephys_rsvp_fixation.json')
         def logs_factory(**kwargs):
+            if not eye_tracking_enabled:
+                self.assertIsNone(kwargs['eye_tracking_config'])
+                self.assertIsNone(kwargs['on_eye_state'])
+                self.assertIsNone(kwargs['eye_recalibration'])
             for key in ('eye_tracking_config', 'on_eye_state', 'eye_recalibration'):
                 kwargs.pop(key)
             return real_logs(**kwargs)
@@ -338,9 +360,10 @@ class RSVPTaskTests(unittest.TestCase):
              patch('time.perf_counter_ns', side_effect=lambda: clock.ns), \
              patch('time.sleep', side_effect=clock.sleep), \
              patch.object(task, 'SessionLogBundle', side_effect=logs_factory), \
-             patch.object(task,'DotFixationGate',return_value=gate), \
+             patch.object(task,'DotFixationGate',return_value=gate) as gate_factory, \
              patch.object(task,'load_afc_stimulus_space',return_value=space), \
-             patch.object(task,'load_eye_tracking_settings',return_value=EyeTrackingSettings()), \
+             patch.object(task,'load_eye_tracking_settings', side_effect=lambda cfg:
+                          EyeTrackingSettings() if eye_tracking_enabled else load_eye_tracking_settings(cfg)), \
              patch.object(task,'TriggeredDOUTPulseController') as pump_class, \
              patch.dict(sys.modules, {'zmq': fake_network}), \
              patch.object(task,'build_main_and_worker_affinity_plan',return_value={}):
@@ -377,7 +400,51 @@ class RSVPTaskTests(unittest.TestCase):
             self.last_messages = list(csv.DictReader(next(Path(directory).rglob('message_log.tsv')).open(),delimiter='\t'))
             self.last_code_library = json.loads(next(Path(directory).rglob('event_code_library.json')).read_text())
             self.last_network = fake_network.messages
+            if not eye_tracking_enabled:
+                gate_factory.assert_not_called()
+                self.assertEqual(gate.mock_calls, [])
         return rows, events, starts, generated, pump, win
+
+    def test_disabled_tracking_starts_on_first_flip_without_fixation_events(self):
+        rows, events, starts, generated, pump, win = self.exercise(
+            eye_tracking_enabled=False, network=True,
+            # These inactive gaze/cue settings must neither be needed nor used.
+            config_updates=dict(fixation_criteria_s=None, fixation_window_radius=None,
+                                broken_fixation_timeout=-1, dot_size=None),
+        )
+        self.assertTrue(win.scenes[0])
+        self.assertEqual(win.flips[0] - win.anchor_ns, round(1e9 / 60))
+        self.assertEqual(starts, [])
+        self.assertEqual(generated, 3)
+        self.assertEqual([r['completed'] for r in rows], ['1'] * 3)
+        self.assertFalse({'option_1_dot', 'fixation_accepted', 'fixation_broken'} & {e['event'] for e in events})
+        self.assertLess(pump.request_times[0], win.flips[0] / 1e9)
+        self.assertGreaterEqual(len(pump.request_times), 2)
+        settings = json.loads(next(m['message'].removeprefix('rsvp_settings ')
+                                   for m in self.last_messages if m['message'].startswith('rsvp_settings ')))
+        self.assertEqual(settings['gate'], {'eye_tracking_enabled': False})
+        self.assertNotIn('dot_size', settings['presentation'])
+        self.assertNotIn('fixation_accept_fraction', settings['implementation'])
+        self.assertEqual([m['row'] for m in self.last_network if m['type'] == 'event_log'], events)
+        self.assertEqual([m['row'] for m in self.last_network if m['type'] == 'behavior_log'], rows)
+
+    def test_disabled_tracking_resumes_automatically_after_touch_timeout(self):
+        rows, events, starts, _, pump, _ = self.exercise(eye_tracking_enabled=False, interruption='touch')
+        self.assertEqual(starts, [])
+        self.assertEqual([r['trial_num'] for r in rows], ['1', '2', '3', '4'])
+        self.assertEqual([r['completed'] for r in rows], ['0', '1', '1', '1'])
+        self.assertEqual(rows[0]['outcome'], 'touch')
+        self.assertFalse({'option_1_dot', 'fixation_accepted', 'fixation_broken'} & {e['event'] for e in events})
+        timeout = next(e for e in events if e['event'] == 'timeout_interval')
+        resumed = next(e for e in events if e['event'] == 'option_1_on' and e['trial_num'] == '2')
+        delay_ns = int(resumed['task_time_ns']) - int(timeout['task_time_ns'])
+        self.assertGreaterEqual(delay_ns, 400_000_000)
+        self.assertLess(delay_ns, 400_000_000 + 1e9 / 60 + 2_000_000)
+        reward_onsets = [int(e['task_time_ns']) for e in events if e['event'] == 'pump_on']
+        self.assertFalse(any(int(timeout['task_time_ns']) <= t < int(timeout['task_time_ns']) + 400_000_000
+                             for t in reward_onsets))
+        self.assertTrue(any(int(timeout['task_time_ns']) + 400_000_000 <= t <= int(resumed['task_time_ns'])
+                            for t in reward_onsets))
 
     def test_completed_and_total_counts_and_timeout_reacquisition(self):
         for interruption in (None, 'touch', 'fixation_broken'):

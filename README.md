@@ -2039,9 +2039,19 @@ python task/random_image_sequence.py --config example_config.json --n 20 --durat
 ### RSVP fixation task
 
 Launch `python task/rsvp.py --config config_files/csc2/ephys_rsvp_fixation.json`, or use
-**CSC2 → RSVP** in the Raspberry Pi launcher. RSVP requires enabled eye tracking
-and `fixed_positions=true`; `center_point` is the stimulus/fixation position in
+**CSC2 → RSVP** in the Raspberry Pi launcher. RSVP requires
+`fixed_positions=true`; `center_point` is the stimulus/fixation position in
 participant-view pixels.
+
+With `eye_tracking.enabled=false`, fixation is treated as continuously accepted.
+Rapid presentation starts immediately after the normal block setup and optional
+context symbol, without an acquisition dot or fixation dwell. The initial reward
+and repeating reward schedule still apply. A touch still blanks the display and
+inhibits rewards for its timeout; presentation resumes automatically afterward
+once contact is released. In this mode no eye tracker or calibration is required,
+and inactive fixation criteria, radius and broken-fixation timeout are ignored.
+The settings message identifies disabled eye tracking; no measured fixation or
+acquisition-dot events are emitted.
 
 RSVP uses the same shape/color sampler, SVG renderer and TSV ordering as active
 foraging. Base shape/color pairs are uniform, and luminance is independently
@@ -2049,8 +2059,8 @@ uniform across `n_lum_levels`. Sampling is with replacement across presentations
 The first color TSV row supplies the background grey and is excluded from the
 stimulus palette. `seed` makes the sequence reproducible.
 
-A dot at `center_point` cues acquisition. After continuous gaze within
-`fixation_window_radius` for `fixation_criteria_s`, fixation registers, one pump
+With eye tracking enabled, a dot at `center_point` cues acquisition. After continuous
+gaze within `fixation_window_radius` for `fixation_criteria_s`, fixation registers, one pump
 pulse is requested immediately, and the dot disappears. The task alternates a
 stimulus for `duration` seconds and grey for `iti` seconds. The small fixation
 cross remains underneath the dot/stimulus and is visible during grey intervals.

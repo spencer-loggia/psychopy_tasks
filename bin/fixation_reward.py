@@ -15,6 +15,8 @@ class SustainedFixationReward:
     The existing detector owns gaze histories; this policy owns acquisition,
     jittered reward deadlines and inhibition. No optional scheduling settings
     are imposed on ordinary dot gates or rolling-window reward policies.
+    A missing gate treats fixation as continuously accepted, while preserving
+    explicit inhibition (for example, a screen-touch timeout).
     """
 
     def __init__(self, gate, *, fixation_reward_interval=None,
@@ -42,7 +44,7 @@ class SustainedFixationReward:
         """Return acquired, broken, waiting, active or unavailable."""
         if now_s < self.blocked_until_s:
             return "waiting"
-        status = self.gate.status(now_s=now_s)
+        status = self.gate.status(now_s=now_s) if self.gate is not None else 1
         if status is FIXATION_UNAVAILABLE:
             return "unavailable"
         if status is None:
@@ -73,7 +75,8 @@ class SustainedFixationReward:
         self.active = False
         self.next_reward_s = math.inf
         self.blocked_until_s = max(self.blocked_until_s, now_s + duration_s)
-        self.gate.stop(blocking=False)
+        if self.gate is not None:
+            self.gate.stop(blocking=False)
 
 
 def _positive_finite_setting(value, name):

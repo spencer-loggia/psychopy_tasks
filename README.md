@@ -2064,6 +2064,9 @@ gaze within `fixation_window_radius` for `fixation_criteria_s`, fixation registe
 pulse is requested immediately, and the dot disappears. The task alternates a
 stimulus for `duration` seconds and grey for `iti` seconds. The small fixation
 cross remains underneath the dot/stimulus and is visible during grey intervals.
+The acquisition dwell is checked once per fixation bout. Accepted fixation and
+its reward schedule continue across stimulus, grey and trial boundaries; a new
+dot is needed only after an interruption and its timeout.
 Both visual durations must be positive; each occupies at least one refresh.
 Visual durations use the shared refresh-locked scheduler; requested and actual
 onset/offset times and missed-transition measurements are logged.

@@ -125,6 +125,7 @@ class DotFixationGate:
         with self._lock:
             if not self._windows or state.timestamp_perf_s < self._onset_perf_s:
                 return
+            previous = self._last_state
             self._last_state = state
             if self.recalibration is not None:
                 self.recalibration.observe(state)
@@ -135,6 +136,25 @@ class DotFixationGate:
                 )
                 if state.valid else None
             )
+            if self._sustained and self._accepted_index is not None:
+                # Dwell is required only to acquire fixation. Camera samples
+                # arrive behind the presentation clock: rechecking a rolling
+                # dwell at their earlier timestamps can falsely revoke an
+                # acceptance even though every sample remains on target.
+                in_window = position is not None and math.dist(
+                    position, self._targets[self._accepted_index - 1],
+                ) <= self.fixation_window_radius + FIXATION_RADIUS_EPSILON_PX
+                same_sample = previous is not None and (
+                    state.session_id, state.frame_sequence, state.camera_time_ns,
+                ) == (previous.session_id, previous.frame_sequence, previous.camera_time_ns)
+                continuous = previous is not None and state.session_id == previous.session_id and (
+                    state.timestamp_perf_s == previous.timestamp_perf_s if same_sample else
+                    0 < state.timestamp_perf_s - previous.timestamp_perf_s <= self._max_gap_s
+                )
+                if not (in_window and continuous) and not self._break_latched:
+                    self.break_perf_s = state.timestamp_perf_s
+                    self._break_latched = True
+                return
             if self._stable_window is not None:
                 stable = self._stable_window
                 if position is None or not all(math.isfinite(v) for v in (*position, state.timestamp_perf_s)):
@@ -166,13 +186,6 @@ class DotFixationGate:
                     window.update(state, True)
                 else:
                     window.clear()
-            # RSVP must notice even a brief loss between presentation polls.
-            # Ordinary option gates retain their existing reacquisition rules.
-            if self._sustained and self._accepted_index is not None:
-                if not self._windows[self._accepted_index - 1].accepts(now_s=state.timestamp_perf_s):
-                    if not self._break_latched:
-                        self.break_perf_s = state.timestamp_perf_s
-                    self._break_latched = True
 
     def try_set_window_radius(self, radius, *, now_s):
         """Apply a live radius without waiting for eye acquisition.
@@ -190,7 +203,8 @@ class DotFixationGate:
             if radius == self.fixation_window_radius:
                 return False
             self.fixation_window_radius = radius
-            self._onset_perf_s = max(self._onset_perf_s, now_s)
+            if not (self._sustained and self._accepted_index is not None):
+                self._onset_perf_s = max(self._onset_perf_s, now_s)
             for index, window in enumerate(self._windows, start=1):
                 if self._sustained and index == self._accepted_index:
                     state = self._last_state
@@ -244,6 +258,19 @@ class DotFixationGate:
         try:
             if self._break_latched:
                 return None
+            if self._sustained and self._accepted_index is not None:
+                sample_s = self._last_state.timestamp_perf_s
+                if (sample_s > now_s and self._last_accepted_sample_s is not None
+                        and 0 <= now_s - self._last_accepted_sample_s <= self._max_gap_s):
+                    # Acquisition may publish just after the caller reads its
+                    # clock. Retry without a reward instead of latching a loss.
+                    return FIXATION_UNAVAILABLE
+                if 0 <= now_s - sample_s <= self._max_gap_s:
+                    self._last_accepted_sample_s = sample_s
+                    return self._accepted_index
+                self.break_perf_s = now_s
+                self._break_latched = True
+                return None
             for index, window in enumerate(self._windows, start=1):
                 if window.accepts(now_s=now_s):
                     self._accepted_index = index
@@ -270,9 +297,6 @@ class DotFixationGate:
                 # A calibration correction is not a fixation acceptance. The
                 # usual target window still controls reveal and task timing.
             self._last_accepted_sample_s = None
-            if self._sustained and self._accepted_index is not None:
-                self.break_perf_s = now_s
-                self._break_latched = True
             return None
         finally:
             self._lock.release()

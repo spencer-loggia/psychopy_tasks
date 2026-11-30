@@ -81,6 +81,71 @@ class SustainedFixationTests(unittest.TestCase):
             self.feed(gate, 300, 410)
             self.assertEqual(gate.status(now_s=0.41), 1)
 
+    def test_delayed_centered_samples_preserve_one_acquisition_and_reward_schedule(self):
+        for delay_ms in (5, 20, 30):
+            with self.subTest(delay_ms=delay_ms):
+                gate = self.make_gate()
+                policy = SustainedFixationReward(gate, fixation_reward_interval=0.3)
+                next_sample_ms = 0
+                acquisitions, rewards = [], []
+                for now_ms in range(0, 1001, 2):
+                    while next_sample_ms + delay_ms <= now_ms:
+                        self.feed(gate, next_sample_ms, next_sample_ms)
+                        next_sample_ms += 10
+                    state = policy.poll(now_s=now_ms / 1000)
+                    self.assertNotEqual(state, 'broken', f'Centered gaze falsely broke at {now_ms} ms')
+                    if state == 'acquired':
+                        acquisitions.append(now_ms)
+                    if policy.take_reward(now_s=now_ms / 1000):
+                        rewards.append(now_ms)
+                self.assertEqual(acquisitions, [100])
+                self.assertEqual(rewards, [100, 400, 700, 1000])
+
+    def test_sustained_fixation_still_latches_real_losses(self):
+        for fault in ('outside', 'blink', 'gap', 'stale'):
+            with self.subTest(fault=fault):
+                gate = self.make_gate()
+                self.feed(gate, 0, 110)
+                self.assertEqual(gate.status(now_s=0.11), 1)
+                if fault == 'outside':
+                    self.feed(gate, 120, 120, position=(0.1, 0))
+                elif fault == 'blink':
+                    self.feed(gate, 120, 120, valid=False)
+                elif fault == 'gap':
+                    self.feed(gate, 160, 160)
+                else:
+                    self.assertIsNone(gate.status(now_s=0.16))
+                # Looking back before the next poll must not erase the loss.
+                self.feed(gate, 170, 300)
+                self.assertIsNone(gate.status(now_s=0.3))
+
+    def test_live_radius_keeps_processing_delayed_samples_after_acquisition(self):
+        gate = self.make_gate()
+        self.feed(gate, 0, 110)
+        self.assertEqual(gate.status(now_s=0.14), 1)
+        gate.try_set_window_radius(75, now_s=0.14)
+        for sample_ms in range(120, 201, 10):
+            self.feed(gate, sample_ms, sample_ms)
+            self.assertEqual(gate.status(now_s=(sample_ms + 30) / 1000), 1)
+
+    def test_newer_worker_snapshot_during_poll_is_deferred_without_breaking(self):
+        gate = self.make_gate()
+        self.feed(gate, 0, 110)
+        self.assertEqual(gate.status(now_s=0.11), 1)
+        self.feed(gate, 120, 120)
+        self.assertIs(gate.status(now_s=0.119), FIXATION_UNAVAILABLE)
+        self.assertEqual(gate.status(now_s=0.121), 1)
+
+    def test_sustained_duplicate_samples_cannot_extend_freshness(self):
+        gate = self.make_gate()
+        self.feed(gate, 0, 110)
+        self.assertEqual(gate.status(now_s=0.11), 1)
+        for now in (0.12, 0.13, 0.14):
+            self.feed(gate, 110, 110)
+            self.assertEqual(gate.status(now_s=now), 1)
+        self.feed(gate, 110, 110)
+        self.assertIsNone(gate.status(now_s=0.151))
+
     def test_reward_at_registration_then_jitter_and_fresh_acquisition_after_timeout(self):
         gate = self.make_gate()
         rng = Mock()
@@ -374,7 +439,8 @@ def load_rsvp():
 
 class RSVPTaskTests(unittest.TestCase):
     def exercise(self, *, interruption=None, network=False, eye_tracking_enabled=True, config_updates=None,
-                 with_preview=False, live_edits=None, edit_phase="stimulus", manual_source=None):
+                 with_preview=False, live_edits=None, edit_phase="stimulus", manual_source=None,
+                 gaze_delay_s=None, gaze_break_phase=None):
         task = load_rsvp()
         clock = FakeClock()
         win = Display(clock)
@@ -427,8 +493,42 @@ class RSVPTaskTests(unittest.TestCase):
                     return None
             return 1
         gate.status.side_effect = gate_status
+        next_sample_ns = clock.ns
+        observed = None
+        gaze_break_sent = False
+        def feed_delayed_gaze():
+            nonlocal next_sample_ns, gaze_break_sent
+            self.assertLess(clock.ns - win.anchor_ns, 30_000_000_000, 'RSVP failed to complete')
+            while next_sample_ns + round(gaze_delay_s * 1e9) <= clock.ns:
+                stimulus_onsets = [ns for ns, scene in zip(win.flips, win.scenes) if scene]
+                lose_fixation = False
+                if gaze_break_phase and not gaze_break_sent and stimulus_onsets:
+                    break_ns = stimulus_onsets[0] + (450_000_000 if gaze_break_phase == 'stimulus' else 550_000_000)
+                    lose_fixation = next_sample_ns >= break_ns
+                    gaze_break_sent = lose_fixation
+                observed(EyeTrackerState(
+                    timestamp_perf_s=next_sample_ns / 1e9, frame_sequence=next_sample_ns // 10_000_000,
+                    camera_time_ns=next_sample_ns, valid=not lose_fixation,
+                    rejection_reason='blink' if lose_fixation else None,
+                ))
+                next_sample_ns += 10_000_000
+        def make_gate(settings, **kwargs):
+            nonlocal gate
+            if gaze_delay_s is not None:
+                gate = DotFixationGate(settings, **kwargs)
+                start = gate.start
+                def start_and_record(*args, **options):
+                    starts.append(options['onset_perf_s'])
+                    self.assertLessEqual(len(starts), 2 if gaze_break_phase else 1,
+                                         'Centered gaze caused an unexpected reacquisition dot')
+                    gate.onset = options['onset_perf_s']
+                    start(*args, **options)
+                gate.start = start_and_record
+            return gate
         def mouse_poll():
             nonlocal fired
+            if gaze_delay_s is not None:
+                feed_delayed_gaze()
             press = interruption == 'touch' and not fired and win.scenes and bool(win.scenes[-1]) and clock.seconds() > gate.onset + 0.15
             if not eye_tracking_enabled and interruption == 'touch' and not fired:
                 press = bool(win.scenes and win.scenes[-1]) and clock.ns > win.flips[0] + 50_000_000
@@ -464,8 +564,9 @@ class RSVPTaskTests(unittest.TestCase):
         if network:
             cfg.update(send_network_events=True, source_config_file='config_files/csc2/ephys_rsvp_fixation.json')
         def logs_factory(**kwargs):
-            nonlocal live_settings
+            nonlocal live_settings, observed
             live_settings = kwargs['live_settings']
+            observed = kwargs['on_eye_state']
             if not eye_tracking_enabled:
                 self.assertIsNone(kwargs['eye_tracking_config'])
                 self.assertIsNone(kwargs['on_eye_state'])
@@ -481,7 +582,7 @@ class RSVPTaskTests(unittest.TestCase):
              patch('time.perf_counter_ns', side_effect=lambda: clock.ns), \
              patch('time.sleep', side_effect=clock.sleep), \
              patch.object(task, 'SessionLogBundle', side_effect=logs_factory), \
-             patch.object(task,'DotFixationGate',return_value=gate) as gate_factory, \
+             patch.object(task,'DotFixationGate',side_effect=make_gate) as gate_factory, \
              patch.object(task,'load_afc_stimulus_space',return_value=space), \
              patch.object(task,'load_eye_tracking_settings', side_effect=lambda cfg:
                           EyeTrackingSettings() if eye_tracking_enabled else load_eye_tracking_settings(cfg)), \
@@ -529,6 +630,38 @@ class RSVPTaskTests(unittest.TestCase):
                 gate_factory.assert_not_called()
                 self.assertEqual(gate.mock_calls, [])
         return rows, events, starts, generated, pump, win
+
+    def test_real_detector_continues_across_stimuli_grey_and_rewards_with_latency(self):
+        rows, events, starts, _, pump, _ = self.exercise(
+            gaze_delay_s=0.02, config_updates={'n': 8},
+        )
+        self.assertEqual(len(starts), 1)
+        self.assertEqual([row['completed'] for row in rows], ['1'] * 8)
+        self.assertEqual(sum(e['event'] == 'fixation_accepted' for e in events), 1)
+        self.assertFalse(any(e['event'] in ('timeout_interval', 'fixation_broken') for e in events))
+        visual = [e['event'] for e in events if e['event'] in ('option_1_dot', 'option_1_on', 'option_1_off')]
+        self.assertEqual(visual, ['option_1_dot'] + ['option_1_on', 'option_1_off'] * 8)
+        self.assertGreater(len(pump.request_times), 3)
+        for trial in range(1, 9):
+            flips = [int(e['task_time_ns']) for e in events if e['trial_num'] == str(trial)
+                     and e['event'] in ('option_1_on', 'option_1_off')]
+            self.assertEqual(flips[1] - flips[0], 100_000_000)
+
+    def test_real_detector_reacquires_only_after_loss_during_stimulus_or_grey(self):
+        for phase in ('stimulus', 'grey'):
+            with self.subTest(phase=phase):
+                rows, events, starts, _, _, _ = self.exercise(
+                    gaze_delay_s=0.02, gaze_break_phase=phase, config_updates={'n': 8},
+                )
+                self.assertEqual(len(starts), 2)
+                self.assertEqual(sum(int(r['completed']) for r in rows), 8)
+                self.assertEqual(len(rows), 9 if phase == 'stimulus' else 8)
+                self.assertEqual(sum(e['event'] == 'fixation_accepted' for e in events), 2)
+                self.assertEqual(sum(e['event'] == 'fixation_broken' for e in events), 1)
+                timeout = next(e for e in events if e['event'] == 'timeout_interval')
+                second_dot = [e for e in events if e['event'] == 'option_1_dot'][1]
+                self.assertGreaterEqual(int(second_dot['task_time_ns']) - int(timeout['task_time_ns']), 300_000_000)
+                self.assertEqual([r['trial_num'] for r in rows], [str(i) for i in range(1, len(rows) + 1)])
 
     def test_manual_juice_from_keyboard_and_preview_preserves_trial_timing(self):
         for source in ('keyboard', 'button'):

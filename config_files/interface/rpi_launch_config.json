@@ -120,12 +120,14 @@
             "config": "config_files/video/play_video_config.json"
         },
         "loops": {
-            "csc2_experiment": {
+            "csc2_ephys": {
                 "launch": [
-                    "task/active_foraging.py"
+                    "task/active_foraging.py",
+                    "task/rsvp.py"
                 ],
                 "config": [
-                    "config_files/csc2/yuri_rigtrain_seq_mem_20260908.json"
+                    "config_files/csc2/af_classic_eyetrack_20261106.json",
+                    "config_files/csc2/ephys_rsvp_fixation.json"
                 ],
                 "order_mode": "sequential",
                 "n_iters": null

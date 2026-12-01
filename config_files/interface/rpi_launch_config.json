@@ -126,7 +126,7 @@
                     "task/rsvp.py"
                 ],
                 "config": [
-                    "config_files/csc2/af_classic_eyetrack_20261106.json",
+                    "config_files/csc2/yuri_af_ephys_20261118.json",
                     "config_files/csc2/ephys_rsvp_fixation.json"
                 ],
                 "order_mode": "sequential",

@@ -97,6 +97,11 @@
       "event_type": "frame_flip",
       "description": "The unchanged dot-only interval between sequential stimuli began."
     },
+    "choice_delay_start": {
+      "code": 118,
+      "event_type": "frame_flip",
+      "description": "The post-stimulus delay began before the choice window and choice tone."
+    },
     "cue_touch": {
       "code": 200,
       "event_type": "interaction",
@@ -364,6 +369,7 @@
       "block_context_off"
     ],
     "active_foraging": [
+      "choice_delay_start",
       "fixation_accepted",
       "saccade_timeout",
       "reward_interval",

@@ -166,7 +166,7 @@ class ActiveForagingFixationTests(unittest.TestCase):
                 on_choice_start=None, event_profile="active_foraging", hold_cue=False,
                 require_saccade_to_all_options=True, num_options=2, msg_logger=None,
                 hold_cue_to_init_time_s=0.0, setup_mouse=None, stop_after_s=None,
-                require_hold=None, rotation=0):
+                require_hold=None, rotation=0, choice_delay=None):
         clock = FakeClock()
         module, psychopy = load_presenter(clock)
         window = Display(clock)
@@ -253,6 +253,7 @@ class ActiveForagingFixationTests(unittest.TestCase):
                 pressed_onset_cue=Stimulus() if hold_cue else None,
                 hold_before_choice=hold_cue if require_hold is None else require_hold,
                 hold_cue_to_init_time_s=hold_cue_to_init_time_s,
+                choice_delay=choice_delay,
             )
         events = (
             [call.kwargs for call in logger.method_calls if "event" in call.kwargs]
@@ -325,6 +326,128 @@ class ActiveForagingFixationTests(unittest.TestCase):
         callback.reset_mock()
         self.present(accepted_after=None, timeout=0.05, on_choice_start=callback)
         callback.assert_not_called()
+
+    def test_choice_delay_starts_at_offset_and_preserves_tone_and_choice_timing(self):
+        for sequential, memory in ((True, True), (True, False), (False, True)):
+            for gated in (False, True):
+                with self.subTest(sequential=sequential, memory=memory, gated=gated):
+                    tone_times = []
+                    result, events, metadata, _, window, _ = self.present(
+                        sequential=sequential, memory=memory, gated=gated,
+                        choice_delay=0.066, choice_time=0.2, accepted_after=0.02,
+                        on_choice_start=lambda: tone_times.append(time.perf_counter_ns()),
+                    )
+                    self.assertEqual(result, (False, None))
+                    delay = next(e for e in events if e["event"] == "choice_delay_start")
+                    choice = next(e for e in events if e["event"] == "choice_start")
+                    last_on = next(e for e in reversed(events[:events.index(delay)])
+                                   if e["event"] in ("option_1_on", "option_2_on", "options_on"))
+                    self.assertAlmostEqual((delay["timestamp_perf_ns"] - last_on["timestamp_perf_ns"]) / 1e9,
+                                           0.1, places=8)
+                    self.assertAlmostEqual((choice["timestamp_perf_ns"] - delay["timestamp_perf_ns"]) / 1e9,
+                                           4 / 60, places=8)
+                    self.assertEqual(delay["requested_duration"], 0.066)
+                    self.assertEqual(tone_times, [choice["timestamp_perf_ns"]])
+                    self.assertAlmostEqual((metadata["gray_flip_perf_ns"] - choice["timestamp_perf_ns"]) / 1e9,
+                                           0.2, places=8)
+                    self.assertEqual(window.scenes[window.flips.index(delay["timestamp_perf_ns"])], ())
+                    offsets = [e for e in events if e["event"].endswith("_off")
+                               and e["timestamp_perf_ns"] == delay["timestamp_perf_ns"]]
+                    self.assertTrue(offsets)
+                    self.assertFalse(any(e["event"] == "option_touch" for e in events))
+
+    def test_null_and_zero_choice_delay_keep_offset_and_choice_on_the_same_flip(self):
+        for delay in (None, 0.0):
+            for sequential in (False, True):
+                with self.subTest(delay=delay, sequential=sequential):
+                    _, events, _, _, window, _ = self.present(
+                        sequential=sequential, memory=True, gated=False, choice_delay=delay,
+                    )
+                    self.assertNotIn("choice_delay_start", [e["event"] for e in events])
+                    choice = next(e for e in events if e["event"] == "choice_start")
+                    final_off = next(e for e in reversed(events) if e["event"].endswith("_off"))
+                    self.assertEqual(final_off["timestamp_perf_ns"], choice["timestamp_perf_ns"])
+                    self.assertEqual(window.scenes[-2:], [(), ()])
+
+    def test_choice_delay_does_not_apply_when_presentation_and_choice_share_one_phase(self):
+        for gated in (False, True):
+            with self.subTest(gated=gated):
+                _, events, metadata, _, _, _ = self.present(
+                    sequential=False, memory=False, gated=gated, choice_delay=0.066,
+                )
+                self.assertNotIn("choice_delay_start", [e["event"] for e in events])
+                start = next(e for e in events if e["event"] == ("options_dot" if gated else "options_on"))
+                choice = next(e for e in events if e["event"] == "choice_start")
+                self.assertEqual(start["timestamp_perf_ns"], choice["timestamp_perf_ns"])
+                self.assertAlmostEqual((metadata["gray_flip_perf_ns"] - choice["timestamp_perf_ns"]) / 1e9,
+                                       0.1, places=8)
+
+    def test_choice_delay_keeps_hold_enforced_and_can_abort_without_tone(self):
+        for sequential in (False, True):
+            with self.subTest(sequential=sequential):
+                callback = Mock()
+                result, events, *_ = self.present(
+                    sequential=sequential, hold_cue=True, choice_delay=0.3,
+                    on_choice_start=callback,
+                )
+                self.assertEqual(result, (False, None))
+                callback.assert_called_once_with()
+                self.assertNotIn("initiation_cue_release", [e["event"] for e in events])
+
+                def release_during_delay(clock, window, mouse):
+                    mouse.getPressed.side_effect = lambda **kw: (
+                        (bool(window.flips and clock.seconds() - window.flips[0] / 1e9 < 0.25), False, False),
+                        (0, 0, 0),
+                    )
+
+                callback = Mock()
+                result, events, *_ = self.present(
+                    sequential=sequential, num_options=1, gated=False, hold_cue=True,
+                    choice_delay=0.4, on_choice_start=callback, setup_mouse=release_during_delay,
+                )
+                self.assertEqual(result, (False, None))
+                names = [e["event"] for e in events]
+                self.assertIn("choice_delay_start", names)
+                self.assertIn("initiation_cue_release", names)
+                self.assertNotIn("choice_start", names)
+                callback.assert_not_called()
+
+    def test_choice_delay_ignores_early_taps_and_honors_escape(self):
+        # Two ungated options reach final offset 0.5 s after the first dot.
+        for stop, expected_abort in ((None, False), (0.6, True)):
+            with self.subTest(stop=stop):
+                callback = Mock()
+                result, events, *_ = self.present(
+                    gated=False, choice_delay=0.3, click_intervals=[(0.55, 0.60)],
+                    on_choice_start=callback, stop_after_s=stop,
+                )
+                self.assertEqual(result, (expected_abort, None))
+                self.assertIn("choice_delay_start", [e["event"] for e in events])
+                self.assertNotIn("option_touch", [e["event"] for e in events])
+                self.assertEqual(callback.call_count, 0 if expected_abort else 1)
+
+    def test_delayed_choice_logs_offset_and_measures_reaction_time_from_choice_onset(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            definitions, patterns = load_task_event_definitions("active_foraging")
+            logger = EventLogger(tmp, TaskClock(origin_perf_ns=10_000_000_000),
+                                 EventCodeLibrary(definitions, event_patterns=patterns), auto_flush=False)
+            try:
+                result, *_ = self.present(
+                    gated=False, choice_delay=0.3, choice_time=0.2, event_logger=logger,
+                    click_intervals=[(0.55, 0.60), (0.85, 0.90)],
+                )
+            finally:
+                logger.close()
+            self.assertFalse(result[0])
+            self.assertEqual(result[1]["chosen_index"], 1)
+            self.assertAlmostEqual(result[1]["reaction_time_s"], 0.05, delta=0.005)
+            with logger.path.open() as handle:
+                rows = list(csv.DictReader(handle, delimiter="\t"))
+            delay = next(row for row in rows if row["event"] == "choice_delay_start")
+            offset = next(row for row in rows if row["event"] == "option_2_off")
+            choice = next(row for row in rows if row["event"] == "choice_start")
+            self.assertEqual(delay["task_time_ns"], offset["task_time_ns"])
+            self.assertEqual(int(choice["task_time_ns"]) - int(delay["task_time_ns"]), 300_000_000)
 
     def test_each_sequential_dot_waits_for_fixation_and_logs_once(self):
         result, events, metadata, gate, window, preview = self.present()

@@ -2,6 +2,7 @@
 Helpers to load and validate JSON configuration files for tasks.
 """
 import json
+import math
 from pathlib import Path
 from typing import Dict, Any, List, Mapping, Optional
 from json import JSONDecodeError
@@ -121,6 +122,11 @@ def validate_config(
     if "isi" in cfg:
         if not (isinstance(cfg["isi"], int) or isinstance(cfg["isi"], float)) or cfg["isi"] < 0:
             raise ValueError("Config 'isi' must be a non-negative number (seconds)")
+    if cfg.get("choice_delay") is not None:
+        delay = cfg["choice_delay"]
+        if (isinstance(delay, bool) or not isinstance(delay, (int, float))
+                or not math.isfinite(delay) or delay < 0):
+            raise ValueError("Config 'choice_delay' must be null or a finite non-negative number (seconds)")
     # `bg` is task-specific. active_foraging derives background from colors_tsv,
     # but other tasks may still provide `bg`.
     if "bg" in cfg:

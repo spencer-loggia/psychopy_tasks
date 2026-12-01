@@ -17,7 +17,8 @@ Config keys required/additional:
 - num_afc, n, duration, isi, iti, choice_time, dot_size, dot_color, init_dot_color
 - initiation_cue_center_position, initiation_cue_style, hold_before_choice,
   hold_cue_to_init_time_s
-- choice_period_idicator_tone: optional 100 ms buzzer pulse at choice onset (default false)
+- choice_period_idicator_tone: optional 50 ms buzzer pulse at choice onset (default false)
+- choice_delay: seconds from final stimulus offset to choice onset (null/None means zero)
 - pump_delay_time: delay in seconds between a rewarded choice and the first pump pulse
 - inter_pump_interval: optional delay in seconds between pump pulses; defaults to pump_pulse_time_seconds
 - The reward interval reserves the longest configured pump train for every non-timeout
@@ -153,6 +154,7 @@ def parse_args():
         ),
     )
     p.add_argument("--choice_time", type=float, default=None, help="Choice display duration (s)")
+    p.add_argument("--choice_delay", type=float, default=None, help="Delay from final stimulus offset to choice onset (s; default zero)")
     p.add_argument(
         "--iti",
         "--ibi",
@@ -290,8 +292,10 @@ def run_task(
     require_saccade_to_all_options: bool = True,
     network_events_config=None,
     block_context_symbol=None,
+    choice_delay: Optional[float] = None,
 ):
     validate_choice_tone(choice_period_idicator_tone)
+    choice_delay = 0.0 if choice_delay is None else float(choice_delay)
     placement_distribution = normalize_placement_distribution(placement_distribution)
     validate_dot_fixation_config(
         wait_for_saccade_on_dot,
@@ -390,7 +394,7 @@ def run_task(
             is_memory=bool(is_memory),
         )
         validate_requested_durations(
-            {"isi": isi, "choice_time": choice_time, "iti": iti,
+            {"isi": isi, "choice_time": choice_time, "choice_delay": choice_delay, "iti": iti,
              "timeout_duration_seconds": timeout_duration_seconds},
             positive={"choice_time"},
             context="active_foraging",
@@ -633,6 +637,7 @@ def run_task(
             dur_fr, dur_s = (0, 0.0)
         isi_fr, isi_s = _q(isi, at_least_one=False)
         ch_fr, ch_s = _q(choice_time, at_least_one=False)
+        ch_delay_fr, ch_delay_s = _q(choice_delay, at_least_one=False)
         iti_frames, iti_s = _q(iti, at_least_one=False)
         msg_logger.log(
             "INFO",
@@ -641,6 +646,7 @@ def run_task(
                 f"duration={duration:.6f}s-> {dur_fr}fr({dur_s:.6f}s) "
                 f"isi={isi:.6f}s-> {isi_fr}fr({isi_s:.6f}s) "
                 f"choice_time={choice_time:.6f}s-> {ch_fr}fr({ch_s:.6f}s) "
+                f"choice_delay={choice_delay:.6f}s-> {ch_delay_fr}fr({ch_delay_s:.6f}s) "
                 f"iti={iti:.6f}s-> {iti_frames}fr({iti_s:.6f}s)"
             ),
         )
@@ -938,6 +944,7 @@ def run_task(
         "presentation": {
             "sequential": bool(sequential), "is_memory": bool(is_memory),
             "isi_s": float(isi), "duration_s": float(duration), "choice_time_s": float(choice_time),
+            "choice_delay_s": choice_delay,
             "choice_hitbox_scale": 1.25 if touchscreen else 1.0,
         },
         "implementation": {
@@ -1035,6 +1042,7 @@ def run_task(
                 positions=positions,
                 duration=duration,
                 choice_time=choice_time,
+                choice_delay=choice_delay,
                 dot_size=dot_size,
                 dot_color=dot_color,
                 bg_rect=bg_rect,
@@ -1379,6 +1387,7 @@ def main():
             num_afc=num_afc,
             duration=duration,
             choice_time=choice_time,
+            choice_delay=_get("choice_delay"),
             iti=iti,
             isi=isi,
             wait_for_saccade_on_dot=cfg.get("wait_for_saccade_on_dot", False),

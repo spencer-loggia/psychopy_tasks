@@ -1613,6 +1613,17 @@ that deadline. The minimum ISI still applies before a stimulus can be revealed.
 With `is_memory=true`, the stimulus timer starts with the first revealed option after
 the minimum ISI, followed by dot-only choice.
 
+`choice_delay` adds a delay in seconds between the final stimulus offset and the
+choice period in sequential or memory modes. Omitted, `null` (`None` in Python),
+and `0` all mean no delay and no extra display flip. Positive delays use the nearest
+whole number of display frames; for example, `0.066` is four frames (about 66.7 ms)
+at 60 Hz. During the delay, option images are hidden, existing location dots remain,
+and any required initiation-cue hold stays active. The choice tone and the full
+`choice_time` window begin together on the subsequent choice flip. The delay onset
+is logged as `choice_delay_start`, alongside any option-offset events. It does not
+apply to simultaneous non-memory trials, where presentation and choice share one
+window. `--choice_delay SECONDS` overrides the JSON value.
+
 In every active-foraging mode, an option touch is eligible only after at least one option image has
 actually flipped onto the subject display in that trial. Fixation acceptance alone does not unlock
 choice. Early touches are consumed and logged as `choice_touch_rejected` messages with
@@ -1667,12 +1678,12 @@ Common `active_foraging` configurations:
 - Config A-memory: `sequential=false`, `is_memory=true`
   - `isi`: all choice-location dots are shown together before the stimuli, when greater than zero.
   - `duration`: the full array appears together for this long and choices are not accepted yet.
-  - `choice_time`: after `duration`, only memory dots remain visible and selectable for this long.
+  - `choice_time`: after `duration` and any `choice_delay`, only memory dots remain visible and selectable for this long.
 
 - Config B: `sequential=true`, `is_memory=true`
   - For each option in the trial: show that option's dot for `isi`, then show that stimulus for `duration`. After every stimulus except the last, hold the post-stimulus dot scene unchanged for `isi` before the next option's dot cue.
   - After each stimulus disappears, its location remains as a memory dot.
-  - After the final stimulus, the task enters a dot-only choice period for `choice_time`.
+  - After the final stimulus and any `choice_delay`, the task enters a dot-only choice period for `choice_time`.
   - `iti` starts only after the resulting reward or timeout has finished.
 
 Active Foraging Positioning
@@ -1743,7 +1754,7 @@ outcome interval without pump pulses precedes the full inter-trial interval. Whe
 before and after choice and black while the choice window is open.
 
 Active foraging and match-to-cue also accept `"choice_period_idicator_tone": true`
-(default `false`; the spelling shown is the config key). This produces a 100 ms pulse
+(default `false`; the spelling shown is the config key). This produces a 50 ms pulse
 on `buzz_pin` (DAQC2 DOUT bit, default `1`) in the display flip callback that opens
 the choice period. With `hold_before_choice=true`, it signals that the subject may
 release the cue. It also works without cue holding, across sequential, simultaneous,
@@ -1751,7 +1762,7 @@ memory, and non-memory modes, including gaze-gated choice onset.
 The offset runs independently so the pulse does not block responses or extend the
 choice window. A timeout or task exit cancels a remaining pulse; its timer cannot
 truncate the timeout buzzer. Edges use the existing `buzzer_on` / `buzzer_off` events,
-with a requested ON duration of `0.100` seconds. As with other task outputs, physical
+with a requested ON duration of `0.050` seconds. As with other task outputs, physical
 sound requires `raspi=true` and available DAQC2 hardware; otherwise only events are logged.
 The option is currently enabled only in
 `config_files/csc2/yuri_headfix_train_seq_mem_hold_saccade_20261111.json` and

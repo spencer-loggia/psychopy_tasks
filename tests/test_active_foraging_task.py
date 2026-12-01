@@ -13,6 +13,7 @@ from unittest.mock import Mock, patch
 
 import bin
 import numpy as np
+from bin.config import validate_config
 from bin.config_snapshot import build_task_config_snapshot
 from bin.screen import ScreenGeometry, oriented_size, rotate_centered_point, software_stimulus_rotation
 from bin.pump_control import PumpPulseControl
@@ -82,6 +83,37 @@ class ActiveForagingTaskTests(unittest.TestCase):
     def test_choice_tone_callback_and_timeout_handoff(self):
         with tempfile.TemporaryDirectory() as tmp:
             self._exercise_task(Path(tmp), True, True, tone_enabled=True)
+
+    def test_choice_delay_config_and_cli_reach_task(self):
+        path = Path(__file__).resolve().parents[1] / "config_files/csc2/af_classic_eyetrack_20261106.json"
+        for configured, cli, expected in (
+            ({}, [], None), ({"choice_delay": None}, [], None),
+            ({"choice_delay": 0}, [], 0), ({"choice_delay": 0.066}, [], 0.066),
+            ({"choice_delay": 0.066}, ["--choice_delay", "0.15"], 0.15),
+        ):
+            with self.subTest(configured=configured, cli=cli):
+                task = load_task()
+                cfg = json.loads(path.read_text())
+                cfg.update(configured, screens={"main": 0, "experimenter": 1})
+                with patch.object(sys, "argv", ["active_foraging", "--config", str(path), *cli]), patch.object(
+                    task, "load_config", return_value=cfg,
+                ), patch.object(task, "load_eye_tracking_settings", return_value=None), patch.object(
+                    task, "run_task", return_value="done",
+                ) as run:
+                    task.main()
+                self.assertEqual(run.call_args.kwargs["choice_delay"], expected)
+                snapshot = build_task_config_snapshot(cfg, launch_path="task/active_foraging.py")
+                self.assertEqual(snapshot.get("choice_delay"), configured.get("choice_delay"))
+
+    def test_choice_delay_rejects_invalid_config(self):
+        for value in (-0.01, float("nan"), float("inf"), True, "0.066", [], {}):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "choice_delay"):
+                validate_config({"choice_delay": value})
+
+    def test_choice_delay_reaches_presenter(self):
+        for delay in (None, 0.0, 0.066):
+            with self.subTest(delay=delay), tempfile.TemporaryDirectory() as tmp:
+                self._exercise_task(Path(tmp), True, True, placement_options={"choice_delay": delay})
 
     def test_placement_distribution_defaults_and_cli_override_reach_task(self):
         path = Path(__file__).resolve().parents[1] / "config_files/csc2/af_classic_eyetrack_20261106.json"
@@ -352,6 +384,7 @@ class ActiveForagingTaskTests(unittest.TestCase):
 
         def present(**kwargs):
             position_trials.append(kwargs["positions"])
+            self.assertEqual(kwargs["choice_delay"], placement_options.get("choice_delay") or 0.0)
             self.assertIs(kwargs["require_saccade_to_all_options"],
                           placement_options.get("require_saccade_to_all_options", True))
             if tone_enabled:

@@ -2075,6 +2075,7 @@ def present_trial_with_persistent_dots(
     saccade_wait_timeout_s: Optional[float] = 1.0,
     on_choice_start: Optional[Callable[[], None]] = None,
     require_saccade_to_all_options: bool = True,
+    choice_delay: Optional[float] = None,
 ):
     """Present stimuli one at a time, leave faint dots at their locations,
     show all dots for `choice_time`, then clear.
@@ -2093,8 +2094,11 @@ def present_trial_with_persistent_dots(
     cue's configured frame duration and after it has been cleared from the main
     display. A truthy callback return value aborts the trial. In sequential
     mode, ``isi`` also controls an unchanged dot-scene hold between consecutive
-    stimuli. ``on_choice_start`` runs once in the display flip callback that
-    opens choice input, after capturing the display timestamp. It must not wait.
+    stimuli. ``choice_delay`` holds the post-stimulus scene before opening
+    choice in sequential or memory modes; None means zero. The initiation hold
+    remains enforced throughout the delay. ``on_choice_start`` runs once in the
+    display flip callback that opens choice input, after capturing the display
+    timestamp. It must not wait.
     """
     from psychopy import core as _core
 
@@ -2153,6 +2157,7 @@ def present_trial_with_persistent_dots(
     delay_plan = plan_frame_duration(pre_options_delay, fps)
     isi_plan = plan_frame_duration(isi, fps, minimum_frames=1 if dot_fixation_gate is not None else 0)
     choice_plan = plan_frame_duration(choice_time, fps, minimum_frames=1)
+    choice_delay_plan = plan_frame_duration(0.0 if choice_delay is None else choice_delay, fps)
     if sequential or is_memory:
         stim_plan = plan_frame_duration(duration, fps, minimum_frames=1)
     else:
@@ -2832,6 +2837,7 @@ def present_trial_with_persistent_dots(
             f"stim_duration={duration:.6f}s-> {stim_frames}fr({stim_s:.6f}s) "
             f"isi={isi:.6f}s-> {isi_frames}fr({isi_s:.6f}s) "
             f"choice_time={choice_time:.6f}s-> {choice_plan.frame_count}fr({choice_s:.6f}s) "
+            f"choice_delay={choice_delay_plan.requested_s:.6f}s-> {choice_delay_plan.frame_count}fr({choice_delay_plan.scheduled_s:.6f}s) "
             f"pre_options_cue={float(pre_options_cue_duration):.6f}s-> {cue_frames}fr({cue_s:.6f}s) "
             f"pre_options_delay={float(pre_options_delay):.6f}s-> {delay_frames}fr({delay_s:.6f}s)"
         ),
@@ -3131,6 +3137,24 @@ def present_trial_with_persistent_dots(
                 allow_unaccepted_recalibration=is_active_foraging and first_option_alone,
             )
 
+    def _begin_choice_delay(offset_target):
+        """Hide the final stimulus, retaining dots and the pre-choice hold cue."""
+        bg_rect.draw()
+        for dot in dots:
+            dot.draw()
+        _draw_pre_choice_overlay()
+        timing = _flip_prepared_scene(offset_target, "experimenter_exit_during_choice_delay")
+        if timing is not None:
+            _record_option_scene(timing, [])
+            logger.log_frame_flip(
+                trial_num=trial_num, event="choice_delay_start",
+                timestamp_perf_ns=timing.actual_perf_ns,
+                requested_timestamp_perf_ns=timing.requested_perf_ns,
+                requested_duration=choice_delay_plan.requested_s,
+            )
+            _show_preview([])
+        return timing
+
     def _log_fixation_accepted(option_index, now_s):
         logger.log_interaction(
             trial_num=trial_num, event="fixation_accepted",
@@ -3230,18 +3254,26 @@ def present_trial_with_persistent_dots(
                     is_memory and stimulus_started and not choice_started
                     and now >= flip_submission_time(stimulus_deadline, frame_dur)
                 ):
-                    _prepare_choice_display()
                     for dot, record in zip(dots, dot_records):
                         dot.fillColor = rgb255_to_psychopy(dot_color)
                         dot.fillColorSpace = "rgb"
                         record["color"] = tuple(dot_color)
+                    choice_target = stimulus_deadline
+                    if choice_delay_plan.frame_count > 0:
+                        delay_timing = _begin_choice_delay(stimulus_deadline)
+                        if delay_timing is None:
+                            return False
+                        choice_target = transition_scheduler.target_after(
+                            delay_timing.actual_perf_s, choice_delay_plan,
+                        )
+                    _prepare_choice_display()
                     bg_rect.draw()
                     for dot in dots:
                         dot.draw()
                     if fix is not None:
                         fix.draw()
                     timing = _flip_prepared_scene(
-                        stimulus_deadline, "experimenter_exit_during_choice_start",
+                        choice_target, "experimenter_exit_during_choice_start",
                         before_flip_callback=_open_choice_input,
                     )
                     if timing is None:
@@ -3424,7 +3456,7 @@ def present_trial_with_persistent_dots(
             # In sequential trials, `isi` governs both the dot cue and a
             # distinct hold between stimuli. During that hold, the
             # post-stimulus dot scene remains visible and unchanged. The hold
-            # is not shown after the final stimulus, immediately before choice.
+            # is not shown after the final stimulus; choice_delay controls that gap.
             if idx < len(trial_options) and isi_frames > 0:
                 fixation_positions.clear()
                 bg_rect.draw()
@@ -3582,6 +3614,13 @@ def present_trial_with_persistent_dots(
     if not click_registered:
         fixation_positions.clear()
         if not choice_started:
+            if choice_delay_plan.frame_count > 0:
+                delay_timing = _begin_choice_delay(next_visual_target_perf_s)
+                if delay_timing is None:
+                    return _interrupted_result()
+                next_visual_target_perf_s = transition_scheduler.target_after(
+                    delay_timing.actual_perf_s, choice_delay_plan,
+                )
             choice_indices = [index for index in range(1, len(trial_options) + 1)
                               if index not in skipped_option_indices]
             _prepare_choice_display()

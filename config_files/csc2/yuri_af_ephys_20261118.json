@@ -77,7 +77,7 @@
   "hold_cue_to_init_time_s": 0.1,
 
   "wait_for_saccade_on_dot": true,
-  "fixation_window_radius": 250,
+  "fixation_window_radius": 350,
   "fixation_criteria_s": 0.1,
   "saccade_wait_timeout_s": 2.0,
   "require_saccade_to_all_options": true,
@@ -88,6 +88,7 @@
   "num_afc": 2,
   "choice_time": 2.0,
   "isi": 0.15,
+  "choice_delay": 0.066,
   "fixed_positions": false,
   "sequential": true,
   "is_memory": true,

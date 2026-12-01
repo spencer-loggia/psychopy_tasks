@@ -3,6 +3,7 @@
 import csv
 import ast
 import importlib.util
+import io
 import json
 from pathlib import Path
 import sys
@@ -47,6 +48,22 @@ def load_task():
 
 
 class ActiveForagingTaskTests(unittest.TestCase):
+    def test_main_reports_full_traceback_and_failure_exit_status(self):
+        task = load_task()
+        path = Path(__file__).resolve().parents[1] / "config_files/csc2/af_classic_eyetrack_20261106.json"
+        cfg = json.loads(path.read_text())
+        cfg["screens"] = {"main": 0, "experimenter": 1}
+        stderr = io.StringIO()
+        with patch.object(sys, "argv", ["active_foraging", "--config", str(path)]), \
+                patch.object(task, "load_config", return_value=cfg), \
+                patch.object(task, "load_eye_tracking_settings", return_value=None), \
+                patch.object(task, "run_task", side_effect=RuntimeError("display exhausted")), \
+                patch.object(sys, "stderr", stderr), self.assertRaises(SystemExit) as error:
+            task.main()
+        self.assertEqual(error.exception.code, 1)
+        self.assertIn("Traceback (most recent call last)", stderr.getvalue())
+        self.assertIn("RuntimeError: display exhausted", stderr.getvalue())
+
     def test_network_metadata_uses_the_effective_cli_subject(self):
         task = load_task()
         path = Path(__file__).resolve().parents[1] / "config_files/csc2/af_classic_eyetrack_20261106.json"

@@ -34,6 +34,7 @@ import sys
 import time
 import random
 import threading
+import traceback
 from pathlib import Path
 from typing import Tuple, Optional, List, Dict, Any, Mapping
 import pandas as pd
@@ -1233,6 +1234,9 @@ def run_task(
                     break
             trial_num += 1
 
+    except Exception:
+        task_end_notes = "error"
+        raise
     finally:
         if choice_tone is not None:
             try:
@@ -1450,6 +1454,7 @@ def main():
         if task_end_status != "done":
             sys.exit(USER_EXIT_CODE)
     except Exception as e:
+        traceback.print_exc()
         print(f"ERROR: {e}", file=sys.stderr)
         sys.exit(1)
 

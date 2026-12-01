@@ -794,9 +794,8 @@ class VideoPlaybackTests(unittest.TestCase):
                 "BufferedVideoFrameStream",
                 return_value=frame_stream,
             ),
-            patch.object(
-                video_utils.visual,
-                "ImageStim",
+            patch(
+                "bin.image_stim.make_image_stim",
                 return_value=stimulus,
             ) as image_stim,
             patch.object(

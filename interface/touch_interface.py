@@ -63,6 +63,7 @@ from interface.experiment_eye_tracker import request_eye_tracker_shutdown
 from interface.hardware_debug import HardwareDebugPanel
 from bin.eye_tracker_warnings import show_eye_tracker_warning
 from bin.task_lifecycle import (
+    TASK_PROCESS_LOG_FILENAME,
     TASK_WINDOW_READY_ENV,
     TASK_WINDOW_RELEASE_ENV,
     USER_EXIT_CODE,
@@ -1706,6 +1707,9 @@ class TouchInterfaceApp:
         ready_path.unlink(missing_ok=True)
         release_path.unlink(missing_ok=True)
         env = self.experiment.subprocess_environment(block)
+        env["PYTHONUNBUFFERED"] = "1"
+        env["PYTHONFAULTHANDLER"] = "1"
+        process_log_path = block.output_dir / TASK_PROCESS_LOG_FILENAME
         from bin.block_sync import VIDEO_PATH_ENV
         env.pop(VIDEO_PATH_ENV, None)
         if self.idle_guard is not None:
@@ -1742,11 +1746,16 @@ class TouchInterfaceApp:
                         f"Video recording warning for block {block.block_num}: {exc}",
                         file=sys.stderr,
                     )
-            process = subprocess.Popen(
-                cmd,
-                cwd=self.working_dir,
-                env=env,
-            )
+            # Write directly to disk: a pipe can fill during a long block,
+            # and captured output must not accumulate in launcher memory.
+            with process_log_path.open("ab") as process_log:
+                process = subprocess.Popen(
+                    cmd,
+                    cwd=self.working_dir,
+                    env=env,
+                    stdout=process_log,
+                    stderr=subprocess.STDOUT,
+                )
             try:
                 returncode = wait_for_task_process(
                     process,
@@ -1765,7 +1774,10 @@ class TouchInterfaceApp:
                 raise
             protocol_path = block.output_dir / "sync_protocol.json"
             if protocol_path.exists() and not json.loads(protocol_path.read_text()).get("end_complete"):
-                raise RuntimeError("Block sync footer did not complete; the block sequence was stopped")
+                raise RuntimeError(
+                    "Block sync footer did not complete; the block sequence was stopped "
+                    f"(task exit {returncode}). See {process_log_path}"
+                )
             return subprocess.CompletedProcess(cmd, returncode)
         finally:
             try:
@@ -1835,7 +1847,8 @@ class TouchInterfaceApp:
                     )
                     messagebox.showwarning(
                         "Task Finished",
-                        f"Block '{block.block_name}' exited with status {result.returncode}; its loop was stopped.",
+                        f"Block '{block.block_name}' exited with status {result.returncode}; its loop was stopped.\n\n"
+                        f"Task output and traceback: {block.output_dir / TASK_PROCESS_LOG_FILENAME}",
                     )
                     break
             else:

@@ -314,6 +314,8 @@ class TaskEyeTrackingTests(unittest.TestCase):
         startup = Mock()
         with patch.dict(sys.modules, {"psychopy": psychopy}), patch.object(
             screen, "open_psychopy_window", return_value=win
+        ), patch.object(
+            screen, "make_image_stim", side_effect=stimulus,
         ), patch.object(screen, "configure_window_vsync"), patch.object(
             screen,
             "_get_latest_preview_command",

@@ -77,6 +77,7 @@ from .dot_fixation import FIXATION_UNAVAILABLE
 from .initiation import build_initiation_cue_image
 from .participant_view import ParticipantView
 from .afc_geometry import prepare_afc_placement
+from .image_stim import make_image_stim
 
 # Global debug flag: when True, utilities may write debug files (PNG) to logs/
 # Default is False; tasks can enable it via CLI (--debug) or config.
@@ -1901,8 +1902,8 @@ def make_image_stim_from_array(
 
     if pil is None:
         # last resort: let PsychoPy try whatever it is
-        return visual.ImageStim(
-            win, image=img_obj, size=size, units="pix", ori=float(ori)
+        return make_image_stim(
+            win, visual_module=visual, image=img_obj, size=size, units="pix", ori=float(ori)
         )
 
     # If a background color was requested earlier during rasterization,
@@ -1925,8 +1926,9 @@ def make_image_stim_from_array(
     if extrema == (255, 255):
         # fully opaque: use RGB image (no mask) and no interpolation to
         # prevent border smoothing artifacts
-        return visual.ImageStim(
+        return make_image_stim(
             win,
+            visual_module=visual,
             image=rgb,
             size=size,
             units="pix",
@@ -1939,8 +1941,9 @@ def make_image_stim_from_array(
     # Convert the 8-bit alpha channel to that range to avoid unintended 50% opacity.
     mask01 = np.asarray(a, dtype=np.float32) / 255.0  # H x W, 0..1
     mask_pm1 = (mask01 * 2.0) - 1.0                  # H x W, -1..1
-    return visual.ImageStim(
+    return make_image_stim(
         win,
+        visual_module=visual,
         image=rgb,
         mask=mask_pm1,
         size=size,

@@ -577,6 +577,9 @@ Experiment-managed task/subprocess policies:
 - Every launchable script must accept `--config`. This includes setup utilities, even if they use only a few fields.
 - Natural completion returns process exit code `0`. Escape, an exit button, Ctrl-C, or another explicit user stop
   returns `130`. Other nonzero codes mean failure. The manager stops a loop for either a user stop or failure.
+- Each block saves task stdout/stderr (including worker errors and tracebacks) to `process.log`. Output goes
+  directly to disk with Python buffering disabled, so long blocks cannot fill a launcher pipe or an in-memory
+  output buffer. Failure dialogs identify this file; active foraging prints the full exception traceback.
 - Tasks using `SessionLogBundle` automatically write directly into the manager-created block directory when the
   manager sets `NEURO_TASK_SESSION_DIR`; they must not add another session directory.
 - The manager sets `NEURO_EVENT_NAME_LIBRARY` so block event-code exports are resolved from the experiment's
@@ -597,6 +600,16 @@ Experiment-managed task/subprocess policies:
   Secondary calibration controls use the shared `ExperimenterPreview` process.
   The diagnostic and preview process are the only other low-level window-factory users. `tests/test_screen_path_policy.py` enforces this invariant for every current task and
   rejects future direct window-factory bypasses.
+
+Image stimuli use `bin.image_stim.make_image_stim()` on both displays, including the shared task, preview,
+and video helpers. PsychoPy 2025.1.1 allocates an OpenGL display list and `_pixbuffID` buffer per image,
+but its destructor omits the list and its texture cleanup checks the differently capitalized `_pixBuffID`.
+Repeated trials and preview updates can therefore exhaust graphics resources during long blocks even when
+Python collects the old images. The shared factory releases all image handles in their owning context and
+makes repeated cleanup safe. Window and image automatic PsychoPy logging default to disabled; the task's
+explicit event, message, and behavior logs remain the recording source. See the pinned
+[ImageStim implementation](https://github.com/psychopy/psychopy/blob/2025.1.1/psychopy/visual/image.py) and
+[texture cleanup implementation](https://github.com/psychopy/psychopy/blob/2025.1.1/psychopy/visual/basevisual.py).
 
 X11 Main-Screen Idle Masking
 ----------------------------

@@ -1,0 +1,75 @@
+"""A failed task leaves its output on disk and stops the launcher loop."""
+
+import os
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from unittest.mock import Mock, patch
+
+from bin.task_lifecycle import TASK_PROCESS_LOG_FILENAME
+from interface.experiment_manager import PreparedBlock
+from interface.touch_interface import TouchInterfaceApp
+
+
+class TaskProcessLoggingTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.directory = Path(temporary.name)
+        config = self.directory / "config.json"
+        config.write_text("{}")
+        self.script = self.directory / "task.py"
+        self.block = PreparedBlock(1, "test", self.script, config, self.directory,
+                                   "b0000000-0000-4000-8000-000000000001")
+        self.app = object.__new__(TouchInterfaceApp)
+        self.app.python_cmd = sys.executable
+        self.app.working_dir = self.directory
+        self.app.cfg = {}
+        self.app.status_var = Mock()
+        self.app.idle_guard = None
+        self.app.experiment = Mock()
+        self.app.experiment.subprocess_environment.return_value = os.environ.copy()
+        self.app._hide_interface_for_process = Mock()
+        self.app._restore_interface_after_process = Mock()
+        self.app._confirm_external_recording_start = Mock(return_value=True)
+        self.app.task_active = self.app.cleanup_active = False
+        self.log_path = self.directory / TASK_PROCESS_LOG_FILENAME
+
+    def test_real_child_output_is_saved_without_a_pipe_and_preserves_exit_status(self):
+        for exit_code in (0, 1, 130):
+            with self.subTest(exit_code=exit_code):
+                self.log_path.unlink(missing_ok=True)
+                self.script.write_text(
+                    "import sys\n"
+                    "print('task output')\n"
+                    # Larger than a pipe buffer; a regression must fail boundedly.
+                    "sys.stderr.write('x' * 1_000_000 + '\\n')\n"
+                    + ("raise RuntimeError('task failure')\n" if exit_code == 1
+                       else f"sys.exit({exit_code})\n")
+                )
+                with patch("interface.touch_interface.wait_for_task_process",
+                           side_effect=lambda process, **kw: process.wait(timeout=5)):
+                    result = self.app._run_block(self.block)
+                self.assertEqual(result.returncode, exit_code)
+                output = self.log_path.read_text()
+                self.assertTrue(output.startswith("task output\n"))
+                self.assertIn("x" * 1_000_000, output)
+                if exit_code == 1:
+                    self.assertIn("Traceback (most recent call last)", output)
+                    self.assertIn("RuntimeError: task failure", output)
+        self.assertEqual(self.app.experiment.finish_block.call_count, 3)
+        self.assertEqual(self.app._restore_interface_after_process.call_count, 3)
+
+    def test_failed_loop_shows_saved_diagnostics_and_does_not_start_another_block(self):
+        self.script.write_text("raise ValueError('display failure')\n")
+        self.app.experiment.prepare_block.return_value = self.block
+        with patch("interface.touch_interface.messagebox.showwarning") as warning:
+            self.app._run_task("test", {
+                "launch": [str(self.script)], "config": [str(self.block.config_path)],
+                "order_mode": "sequential", "n_iters": 2,
+            })
+        self.app.experiment.prepare_block.assert_called_once()
+        self.assertIn(str(self.log_path), warning.call_args.args[1])
+        self.assertIn("ValueError: display failure", self.log_path.read_text())
+        self.assertFalse(self.app.task_active)

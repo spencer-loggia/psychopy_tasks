@@ -47,6 +47,7 @@ if str(_project_root) not in sys.path:
 from bin import utils
 from bin.config import load_config
 from bin.logger import SessionLogBundle
+from bin.image_stim import make_image_stim
 from bin.network_events import load_network_event_settings
 from bin.screen import (
     ExperimenterPreview, load_screen_config, resolve_scene_size,
@@ -229,8 +230,9 @@ def _make_image_stim(
     pos: Position,
 ) -> visual.ImageStim:
     """Display the utility-rendered stimulus directly, without re-normalizing pixels."""
-    return visual.ImageStim(
+    return make_image_stim(
         win,
+        visual_module=visual,
         image=rendered,
         units="pix",
         size=size,

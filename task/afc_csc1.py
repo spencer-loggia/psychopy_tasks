@@ -1445,6 +1445,9 @@ def run_task(
                 pass
             trial_num += 1
 
+    except Exception:
+        task_end_notes = "error"
+        raise
     finally:
         try:
             _set_pump_pin(0, context="task_cleanup")

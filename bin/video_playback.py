@@ -695,10 +695,12 @@ def make_rgb_video_stim(
 ):
     """Allocate one RGB texture for repeated uploads in either display."""
     from PIL import Image
+    from .image_stim import make_image_stim
     if visual_module is None:
         from psychopy import visual as visual_module
-    return visual_module.ImageStim(
-        win, image=Image.new("RGB", tuple(frame_size), (0, 0, 0)), units="pix",
+    return make_image_stim(
+        win, visual_module=visual_module,
+        image=Image.new("RGB", tuple(frame_size), (0, 0, 0)), units="pix",
         size=frame_size if size is None else size, pos=(0.0, 0.0), ori=rotation,
         interpolate=True, flipVert=True, autoLog=False,
     )

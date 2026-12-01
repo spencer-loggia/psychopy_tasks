@@ -21,6 +21,7 @@ from typing import Any, Callable, Dict, Optional, Sequence, Union
 import numpy as np
 from PIL import Image
 from .preview_text import set_preview_text
+from .image_stim import make_image_stim
 
 try:
     from screeninfo import get_monitors
@@ -1277,6 +1278,7 @@ def open_psychopy_window(
         )[0]
     window_kwargs = dict(kwargs)
     window_kwargs.setdefault("checkTiming", False)
+    window_kwargs.setdefault("autoLog", False)
     window_kwargs.update(
         _psychopy_window_kwargs(
             screen_info,
@@ -1639,8 +1641,9 @@ def _build_preview_image_stim(
     alpha = np.asarray(pil.getchannel("A"), dtype=np.float32) / 255.0
     rgb = pil.convert("RGB")
     mask_pm1 = (alpha * 2.0) - 1.0
-    return visual.ImageStim(
+    return make_image_stim(
         win,
+        visual_module=visual,
         image=rgb,
         mask=mask_pm1,
         units="pix",
@@ -2692,8 +2695,9 @@ def _experimenter_preview_process(
                                 initial_source_size,
                                 (0, 0, 0),
                             )
-                            shared_movie_stim = visual.ImageStim(
+                            shared_movie_stim = make_image_stim(
                                 win,
+                                visual_module=visual,
                                 image=blank_image,
                                 units="pix",
                                 size=movie_layout["box_size"],
@@ -2778,8 +2782,9 @@ def _experimenter_preview_process(
                                     actual_source_size,
                                     (0, 0, 0),
                                 )
-                                shared_movie_stim = visual.ImageStim(
+                                shared_movie_stim = make_image_stim(
                                     win,
+                                    visual_module=visual,
                                     image=blank_image,
                                     units="pix",
                                     size=movie_layout["box_size"],

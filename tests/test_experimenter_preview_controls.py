@@ -68,6 +68,11 @@ class ExperimenterPreviewControlsTests(unittest.TestCase):
         self.reward_event, self.exit_event = threading.Event(), threading.Event()
         with patch.dict(sys.modules, {"psychopy": psychopy}), patch(
             "bin.screen.open_psychopy_window", return_value=win,
+        ), patch(
+            "bin.screen.make_image_stim",
+            side_effect=lambda win, **kwargs: factory("image")(
+                win, **{key: value for key, value in kwargs.items() if key != "visual_module"},
+            ),
         ), patch("bin.screen.configure_window_vsync"):
             _experimenter_preview_process(
                 ScreenGeometry(index=1, x=0, y=0, width=800, height=600),

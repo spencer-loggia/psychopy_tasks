@@ -1824,6 +1824,7 @@ def _experimenter_preview_process(
     settings_keyboard_state=None,
     preserve_scene_transitions=False,
     rendered_sequence_shared=None,
+    recalibration_request=None,
 ) -> None:
     startup_reported = False
 
@@ -2730,6 +2731,8 @@ def _experimenter_preview_process(
                         keys.extend(settings_panel.handle_keys(batch))
                 if "r" in keys:
                     reward_event.set()
+                if "c" in keys and recalibration_request is not None:
+                    recalibration_request.value = time.perf_counter()
                 if "escape" in keys:
                     exit_event.set()
             except Exception:
@@ -2949,6 +2952,8 @@ class ExperimenterPreview:
         self._sender_stop = threading.Event()
         self._sender_thread = None
         self._reward_event = self._ctx.Event()
+        self._recalibration_request = self._ctx.Value("d", 0, lock=False)
+        self._last_recalibration_request = 0
         self._exit_event = self._ctx.Event()
         self._stop_event = self._ctx.Event()
         self._calibration_controls = None
@@ -3003,6 +3008,7 @@ class ExperimenterPreview:
                 self._settings_keyboard_state,
                 self._preserve_scene_transitions,
                 self._rendered_sequence,
+                self._recalibration_request,
             ),
             daemon=True,
         )
@@ -3139,6 +3145,13 @@ class ExperimenterPreview:
             return False
         self._reward_event.clear()
         return True
+
+    def consume_manual_recalibration_request(self):
+        requested_s = self._recalibration_request.value
+        if requested_s == self._last_recalibration_request:
+            return None
+        self._last_recalibration_request = requested_s
+        return requested_s
 
     def get_calibration_controls(self) -> dict:
         """Read calibration values and keyboard request counters atomically."""

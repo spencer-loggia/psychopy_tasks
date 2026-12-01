@@ -166,7 +166,7 @@ class ActiveForagingFixationTests(unittest.TestCase):
                 on_choice_start=None, event_profile="active_foraging", hold_cue=False,
                 require_saccade_to_all_options=True, num_options=2, msg_logger=None,
                 hold_cue_to_init_time_s=0.0, setup_mouse=None, stop_after_s=None,
-                require_hold=None, rotation=0, choice_delay=None):
+                require_hold=None, rotation=0, choice_delay=None, on_poll=None):
         clock = FakeClock()
         module, psychopy = load_presenter(clock)
         window = Display(clock)
@@ -222,6 +222,8 @@ class ActiveForagingFixationTests(unittest.TestCase):
             setup_mouse(clock, window, psychopy.event.Mouse.return_value)
 
         def abort():
+            if on_poll is not None:
+                on_poll(clock, window)
             return bool(abort_after is not None and gate.starts
                         and clock.seconds() - gate.onset_s >= abort_after)
 
@@ -285,18 +287,24 @@ class ActiveForagingFixationTests(unittest.TestCase):
                 self.assertTrue(attempts)
                 self.assertEqual(ast.literal_eval(attempts[0].split("click_xy=", 1)[1].split(" matched_idx=", 1)[0]), expected)
 
-    def test_recalibration_fallback_is_enabled_only_for_first_unambiguous_af_dot(self):
-        for sequential, count, profile, expected in (
-            (True, 2, "active_foraging", [True, False]),
-            (False, 2, "active_foraging", [False]),
-            (False, 1, "active_foraging", [True]),
-            (True, 2, "match2cue", [False, False]),
-        ):
-            with self.subTest(sequential=sequential, count=count, profile=profile):
-                _, _, _, gate, _, _ = self.present(
-                    sequential=sequential, num_options=count, event_profile=profile,
+    def test_manual_recalibration_target_follows_visible_single_target_scenes(self):
+        for sequential, count in ((True, 1), (True, 2), (False, 1), (False, 2)):
+            with self.subTest(sequential=sequential, count=count):
+                observed = []
+                _, events, _, _, window, _ = self.present(
+                    sequential=sequential, num_options=count, rotation=90,
+                    on_poll=lambda clock, win: observed.append(
+                        (clock.ns, getattr(win, "_neuro_recalibration_target", None))),
                 )
-                self.assertEqual([kwargs["allow_unaccepted_recalibration"] for _, kwargs in gate.starts], expected)
+                targets = [target for _, target in observed if target is not None]
+                self.assertEqual(bool(targets), sequential or count == 1)
+                for position, onset_s in targets:
+                    self.assertEqual(position, (-100, 0))  # Participant coordinates, not rotated pixels.
+                    self.assertIn(round(onset_s * 1e9), window.flips)
+                if sequential and count == 2:
+                    second_dot = next(e['timestamp_perf_ns'] for e in events if e['event'] == 'option_2_dot')
+                    self.assertTrue(all(target is None for ns, target in observed if ns >= second_dot))
+                self.assertIsNone(window._neuro_recalibration_target)
 
     def test_choice_callback_matches_opening_flip_in_all_modes(self):
         for profile in ("active_foraging", "match2cue"):

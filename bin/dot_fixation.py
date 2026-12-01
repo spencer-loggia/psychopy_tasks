@@ -64,10 +64,8 @@ class DotFixationGate:
         self.fixation_window_radius = _positive_setting(fixation_window_radius, "fixation_window_radius")
         self._calibration = replace(settings.calibration)
         self._max_gap_s = settings.uart.max_sample_age_s
-        self.recalibration = (
-            OffsetRecalibration(settings.calibration, max_gap_s=self._max_gap_s)
-            if settings.automatic_recalibration else None
-        )
+        self.recalibration = OffsetRecalibration(settings.calibration, max_gap_s=self._max_gap_s)
+        self._automatic_recalibration = settings.automatic_recalibration
         self._recalibrated_targets = set()
         self._lock = threading.Lock()
         self._targets = ()
@@ -77,16 +75,12 @@ class DotFixationGate:
         self._first_entry_perf_s = None
         self._last_accepted_sample_s = None
         self._last_state = None
-        self._stable_window = None
-        self._stable_anchor = None
-        self._stable_session = None
         self._sustained = sustained
         self._accepted_index = None
         self._break_latched = False
         self.break_perf_s = None
 
-    def start(self, positions, *, screen_size, onset_perf_s,
-              allow_unaccepted_recalibration=False):
+    def start(self, positions, *, screen_size, onset_perf_s):
         """Begin fresh histories at the actual dot flip, excluding older frames."""
         if not math.isfinite(onset_perf_s):
             raise ValueError("onset_perf_s must be finite")
@@ -110,15 +104,7 @@ class DotFixationGate:
             self._break_latched = False
             self.break_perf_s = None
             self._recalibrated_targets.clear()
-            self._stable_anchor = None
-            self._stable_session = None
-            self._stable_window = (
-                FixationWindow(self.fixation_criteria_s, FIXATION_ACCEPT_FRACTION, max_gap_s=self._max_gap_s)
-                if self.recalibration is not None and allow_unaccepted_recalibration and len(targets) == 1
-                else None
-            )
-            if self.recalibration is not None:
-                self.recalibration.reset_history()
+            self.recalibration.reset_history()
 
     def observe(self, state):
         """Consume each camera observation through the shared fixation detector."""
@@ -127,9 +113,9 @@ class DotFixationGate:
                 return
             previous = self._last_state
             self._last_state = state
-            if self.recalibration is not None:
+            if self._automatic_recalibration:
                 self.recalibration.observe(state)
-                self._calibration = self.recalibration.calibration
+            self._calibration = self.recalibration.calibration
             position = (
                 fraction_to_pixels(
                     self._calibration.map_position(*state.smoothed_position), self._screen_size,
@@ -155,27 +141,6 @@ class DotFixationGate:
                     self.break_perf_s = state.timestamp_perf_s
                     self._break_latched = True
                 return
-            if self._stable_window is not None:
-                stable = self._stable_window
-                if position is None or not all(math.isfinite(v) for v in (*position, state.timestamp_perf_s)):
-                    stable.clear()
-                    self._stable_anchor = None
-                else:
-                    # The same radius/duration used by the target gate defines
-                    # stability around a measured anchor, independent of offset.
-                    reset = (
-                        self._stable_anchor is None
-                        or state.session_id != self._stable_session
-                        or (stable.history and not 0 <= state.timestamp_perf_s - stable.history[-1][0] <= self._max_gap_s)
-                        or (self._stable_anchor is not None and math.dist(
-                            position, self._stable_anchor,
-                        ) > self.fixation_window_radius + FIXATION_RADIUS_EPSILON_PX)
-                    )
-                    if reset:
-                        stable.clear()
-                        self._stable_anchor = position
-                        self._stable_session = state.session_id
-                    stable.update(state, True)
             for target, window in zip(self._targets, self._windows):
                 in_window = position is not None and math.dist(
                     position, target,
@@ -222,11 +187,7 @@ class DotFixationGate:
             if self._accepted_index is None:
                 self._first_entry_perf_s = None
                 self._last_accepted_sample_s = None
-            if self._stable_window is not None:
-                self._stable_window.clear()
-                self._stable_anchor = None
-            if self.recalibration is not None:
-                self.recalibration.reset_history()
+            self.recalibration.reset_history()
             return True
         finally:
             self._lock.release()
@@ -275,7 +236,7 @@ class DotFixationGate:
                 if window.accepts(now_s=now_s):
                     self._accepted_index = index
                     self._last_accepted_sample_s = window.history[-1][0]
-                    if self.recalibration is not None and index not in self._recalibrated_targets:
+                    if self._automatic_recalibration and index not in self._recalibrated_targets:
                         # Only the first acceptance precedes this dot's reveal.
                         # Polls and later refixations must not keep nudging it.
                         self._recalibrated_targets.add(index)
@@ -285,17 +246,6 @@ class DotFixationGate:
                             fixation_start_s=window.history[0][0],
                         )
                     return index
-            if (self._stable_window is not None and 1 not in self._recalibrated_targets
-                    and self._stable_window.accepts(now_s=now_s)):
-                adjusted = self.recalibration.accept(
-                    self._targets[0], now_s=now_s,
-                    screen_size=self._screen_size,
-                    fixation_start_s=self._stable_window.history[0][0],
-                )
-                if adjusted:
-                    self._recalibrated_targets.add(1)
-                # A calibration correction is not a fixation acceptance. The
-                # usual target window still controls reveal and task timing.
             self._last_accepted_sample_s = None
             return None
         finally:
@@ -319,10 +269,6 @@ class DotFixationGate:
             self._last_state = None
             self._break_latched = False
             self.break_perf_s = None
-            self._stable_window = None
-            self._stable_anchor = None
-            self._stable_session = None
-            if self.recalibration is not None:
-                self.recalibration.reset_history()
+            self.recalibration.reset_history()
         finally:
             self._lock.release()

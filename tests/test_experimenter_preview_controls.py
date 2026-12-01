@@ -66,6 +66,7 @@ class ExperimenterPreviewControlsTests(unittest.TestCase):
             settings_keys.put((index, batch))
         self.keyboard_state = [0, 0]
         self.reward_event, self.exit_event = threading.Event(), threading.Event()
+        self.recalibration_request = types.SimpleNamespace(value=0)
         with patch.dict(sys.modules, {"psychopy": psychopy}), patch(
             "bin.screen.open_psychopy_window", return_value=win,
         ), patch(
@@ -82,10 +83,17 @@ class ExperimenterPreviewControlsTests(unittest.TestCase):
                 settings_keys_queue=settings_keys, settings_keyboard_state=self.keyboard_state,
                 preserve_scene_transitions=preserve_scene_transitions,
                 rendered_sequence_shared=self.rendered_sequence,
+                recalibration_request=self.recalibration_request,
             )
         self.assertTrue(startup.send.call_args.args[0]["ok"])
         self.assertEqual(win.flip.call_count, render_cycles + 1)
         return primitives, drawn
+
+    def test_c_requests_recalibration_except_while_editing_a_setting(self):
+        self.render(sync_enabled=False, local_keys=('c',))
+        self.assertGreater(self.recalibration_request.value, 0)
+        self.render(sync_enabled=False, settings=SettingsModel(), local_keys=('tab', 'return', 'c'))
+        self.assertEqual(self.recalibration_request.value, 0)
 
     def test_brief_reveals_and_chosen_status_each_get_a_separate_low_rate_flip(self):
         image = serialize_preview_image(np.zeros((4, 4, 3), dtype=np.uint8))

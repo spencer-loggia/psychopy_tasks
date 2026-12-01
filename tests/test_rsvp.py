@@ -452,6 +452,7 @@ class RSVPTaskTests(unittest.TestCase):
         preview = Mock()
         preview.poll.return_value = False
         preview.consume_manual_reward_request.return_value = False
+        preview.consume_manual_recalibration_request.return_value = None
         manual_sent = False
         def manual_request():
             nonlocal manual_sent
@@ -460,7 +461,7 @@ class RSVPTaskTests(unittest.TestCase):
                 return True
             return False
         if manual_source == 'keyboard':
-            task.event.getKeys = lambda *args, **kwargs: ['r'] if manual_request() else []
+            task.event.getKeys = lambda keyList: ['r'] if 'r' in keyList and manual_request() else []
         elif manual_source == 'button':
             preview.consume_manual_reward_request.side_effect = manual_request
         task.ExperimenterPreview = Mock(return_value=preview)
@@ -597,6 +598,7 @@ class RSVPTaskTests(unittest.TestCase):
             pump.failure = None
             pump.request_times = []
             pending_edges = []
+            self.last_recalibration_targets = []
             def request_pulse(*, duration_s, trial_num, delay_s):
                 pump.request_times.append(clock.seconds())
                 onset = clock.ns + round(delay_s * 1e9)
@@ -607,6 +609,8 @@ class RSVPTaskTests(unittest.TestCase):
                     DOUTPulseEdge(False, index, offset, offset, None, trial_num),
                 ])
             def drain_edges():
+                self.last_recalibration_targets.append(
+                    (clock.ns, getattr(win, '_neuro_recalibration_target', None)))
                 ready = [edge for edge in pending_edges if edge.actual_perf_ns <= clock.ns]
                 pending_edges[:] = [edge for edge in pending_edges if edge.actual_perf_ns > clock.ns]
                 return ready
@@ -634,6 +638,19 @@ class RSVPTaskTests(unittest.TestCase):
                 gate_factory.assert_not_called()
                 self.assertEqual(gate.mock_calls, [])
         return rows, events, starts, generated, pump, win
+
+    def test_manual_target_exists_only_during_actual_dot_or_stimulus_display(self):
+        _, _, starts, _, _, win = self.exercise(config_updates={'center_point': [30, 40]})
+        for ns, target in self.last_recalibration_targets:
+            displayed = [(flip, scene) for flip, scene in zip(win.flips, win.scenes) if flip <= ns]
+            if not displayed:
+                self.assertIsNone(target)
+                continue
+            flip, scene = displayed[-1]
+            if scene or flip in [round(onset * 1e9) for onset in starts]:
+                self.assertEqual(target, ((30, 40), flip / 1e9))
+            else:
+                self.assertIsNone(target)
 
     def test_real_detector_continues_across_stimuli_grey_and_rewards_with_latency(self):
         rows, events, starts, _, pump, _ = self.exercise(

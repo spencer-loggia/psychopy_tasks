@@ -37,6 +37,7 @@ from bin.screen import (
 from bin.task_lifecycle import USER_EXIT_CODE
 from bin.touch_input import AFC_INPUT_POLL_INTERVAL_S, MousePressTracker
 from task.rsvp_timing import BEHAVIOR_FIELDS, RSVPSequence
+from bin.automatic_recalibration import poll_manual_recalibration, set_recalibration_targets
 
 
 class _ExitRequested(Exception):
@@ -200,6 +201,8 @@ def run_task(cfg, *, screen_config, config_path=None):
             # Let the shared editor consume Escape before the task exit key.
             if preview is not None and preview.poll():
                 raise _ExitRequested
+            poll_manual_recalibration(win, logs.eye_tracking, event=event,
+                                      preview=preview, message_logger=messages)
             keys = event.getKeys(["escape", "r"])
             if "escape" in keys:
                 raise _ExitRequested
@@ -216,6 +219,7 @@ def run_task(cfg, *, screen_config, config_path=None):
             return False
 
         def draw(item=None, *, cue=False):
+            win.callOnFlip(set_recalibration_targets, win, [center] if cue or item is not None else [])
             background.draw()
             if cross is not None:
                 cross.draw()
@@ -430,7 +434,6 @@ def run_task(cfg, *, screen_config, config_path=None):
                 cue_on = flip_with_timestamps(win)
                 gate.start(
                     [center], screen_size=scene_size, onset_perf_s=cue_on.actual_perf_s,
-                    allow_unaccepted_recalibration=False,
                 )
                 logger.log_frame_flip(
                     trial_num=None, event="option_1_dot",

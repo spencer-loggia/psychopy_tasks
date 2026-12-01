@@ -1575,22 +1575,25 @@ position as ground truth for the smoothed eye sample at or immediately before **
 before acceptance**. It moves `x_offset` and `y_offset` **5% toward** the offsets that
 would map that sample to the target. Gains, cross terms and quadratic terms stay unchanged.
 Repeated polls or refixations on an already accepted dot do not apply more corrections;
-a new dot presentation starts a fresh opportunity. Active foraging also allows one correction on the
-first dot of each attempt when it is shown alone, even if gaze is outside its acceptance window.
-Valid gaze must remain within `fixation_window_radius` of its measured anchor for
-`fixation_criteria_s`; movement beyond that radius, missing samples or invalidity restarts the stability
-interval. The same 50 ms lookback and 5% offset correction apply. This fallback does not accept
-fixation or reveal the option, and does not apply when multiple dots are visible or to later
-unaccepted dots. A later accepted fixation on that same presentation cannot apply a second correction.
-Missing, stale, invalid or pre-dot
-samples are ignored; fixations without sufficient history at the reference time are skipped.
+a new dot presentation starts a fresh opportunity. Unaccepted fixation never updates the
+calibration, even when gaze is stable outside the target window. Missing, stale, invalid or
+pre-dot samples are ignored; fixations without sufficient history at the reference time are skipped.
+
+In active foraging and RSVP, press **C** on either display while exactly one dot or option
+target is visible to align the latest valid gaze to its center. This changes only the offsets,
+applying the full correction rather than the automatic 5% step. It works with
+`automatic_recalibration=false` and, in active foraging, without the fixation gate.
+Eye tracking must be enabled. Multiple targets (including lingering dots), blank/grey screens,
+stale or invalid gaze, and samples preceding the displayed scene are ignored. Editing a setting
+consumes its own keystrokes. A manual correction does not itself accept fixation or deliver reward.
 
 Corrected mappings are shared immediately with gaze reads, preview and subsequent CSV
 samples. The extra history is bounded, and no fitting, serial calls or disk writes happen
 during correction. After any corrections, normal completion or experimenter exit writes
 one `calibration.json` in the block directory. The manager imports it for the next block
 and the subject's saved calibration; standalone tasks can load it with
-`eye_tracking.calibration_file`. The flag itself is not inherited from a saved calibration.
+`eye_tracking.calibration_file`. Manual corrections use this same save/import path and are counted
+separately in `manual_recalibration.update_count`. The flag itself is not inherited from a saved calibration.
 
 `wait_for_saccade_on_dot` defaults to `false`. Enabling it requires `isi > 0` and
 enabled, calibrated eye tracking. The radius is in subject-display pixels, and the
@@ -2105,6 +2108,10 @@ Unaccepted fixation never triggers recalibration. The ongoing stimulus–grey
 sequence adds no corrections; a fresh acquisition after an interruption permits
 another correction. Updated mappings reach the gaze preview and eye log, and
 are saved in the block's `calibration.json` on exit, as in active foraging.
+
+Press **C** while the acquisition dot or stimulus is visible for a full manual offset correction,
+using the same saving behavior. The shortcut also works with automatic recalibration disabled;
+grey intervals and timeouts have no recalibration target.
 
 During sustained fixation, subsequent rewards are scheduled every
 `fixation_reward_interval + uniform(-fixation_reward_jitter, fixation_reward_jitter)`

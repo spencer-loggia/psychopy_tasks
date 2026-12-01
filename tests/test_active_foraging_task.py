@@ -382,6 +382,7 @@ class ActiveForagingTaskTests(unittest.TestCase):
         preview.set_reward_counts.side_effect = lambda counts: reward_count_updates.append(dict(counts))
         preview.poll.return_value = False
         preview.consume_manual_reward_request.return_value = False
+        preview.consume_manual_recalibration_request.return_value = None
         task.ExperimenterPreview = Mock(return_value=preview)
         utils.setup_task_window.return_value = (
             Mock(size=(800, 600)), ScreenGeometry(0, 0, 0, 800, 600, rotation=output_rotation),

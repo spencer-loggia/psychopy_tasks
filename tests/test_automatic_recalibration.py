@@ -6,6 +6,7 @@ import csv
 import json
 from pathlib import Path
 import tempfile
+import types
 import unittest
 from unittest.mock import Mock, patch
 
@@ -13,11 +14,13 @@ from bin.dot_fixation import DotFixationGate, FIXATION_UNAVAILABLE
 from bin.eye_tracking import EyeCalibration, EyeTrackerState, UARTEyeTrackerConfig
 from bin.eye_tracking_config import EyeTrackingSettings, load_eye_tracking_settings
 from bin.logger import SessionLogBundle
-from bin.task_eye_tracking import read_preview_gaze
+from bin.task_eye_tracking import TaskEyeTrackingSession, read_preview_gaze
+from bin.automatic_recalibration import poll_manual_recalibration, set_recalibration_targets
+from bin.screen import ExperimenterPreview
 
 
 class AutomaticRecalibrationTests(unittest.TestCase):
-    def make_gate(self, *, enabled=True, criteria=0.1, calibration=None, fallback=False, sustained=False):
+    def make_gate(self, *, enabled=True, criteria=0.1, calibration=None, sustained=False):
         settings = EyeTrackingSettings(
             calibration=calibration or EyeCalibration(x_scale=1, y_scale=1),
             uart=UARTEyeTrackerConfig(max_sample_age_s=0.04),
@@ -25,50 +28,20 @@ class AutomaticRecalibrationTests(unittest.TestCase):
         )
         gate = DotFixationGate(settings, fixation_criteria_s=criteria, fixation_window_radius=100,
                                sustained=sustained)
-        gate.start(((200, -100),), screen_size=(1000, 1000), onset_perf_s=1, allow_unaccepted_recalibration=fallback)
+        gate.start(((200, -100),), screen_size=(1000, 1000), onset_perf_s=1)
         return settings, gate
 
-    def test_first_single_dot_stable_outside_gaze_corrects_once_without_acceptance(self):
-        _, gate = self.make_gate(fallback=True)
-        self.feed(gate, end=1090, position=(.5, .2))
-        self.assertIsNone(gate.status(now_s=1.09))
+    def test_stable_off_target_gaze_never_corrects_until_fixation_is_accepted(self):
+        _, gate = self.make_gate()
+        for ms in range(1000, 2001, 10):
+            gate.observe(self.state(ms, position=(.5, .2)))
+            self.assertIsNone(gate.status(now_s=ms / 1000))
         self.assertEqual(gate.recalibration.update_count, 0)
-        self.feed(gate, start=1100, end=1110, position=(.5, .2))
-        self.assertIsNone(gate.status(now_s=1.11))
-        self.assertEqual(gate.recalibration.update_count, 1)
-        self.assertAlmostEqual(gate.recalibration.calibration.x_offset, -.015)
-        self.assertAlmostEqual(gate.recalibration.calibration.y_offset, -.015)
         self.assertFalse(gate.reached_dot_before(2))
-        for _ in range(10):
-            self.assertIsNone(gate.status(now_s=1.11))
-        self.feed(gate, start=1120, end=1240)
-        self.assertEqual(gate.status(now_s=1.24), 1)
+        self.feed(gate, start=2010, end=2120)
+        self.assertEqual(gate.status(now_s=2.12), 1)
         self.assertEqual(gate.recalibration.update_count, 1)
-
-    def test_fallback_rejects_movement_invalid_stale_gapped_and_ambiguous_samples(self):
-        for fault in ("moving", "invalid", "stale", "gap", "multiple", "disabled", "later_dot", "duplicate"):
-            with self.subTest(fault=fault):
-                _, gate = self.make_gate(fallback=fault != "disabled")
-                if fault == "multiple":
-                    gate.start(((200, -100), (-200, 100)), screen_size=(1000, 1000), onset_perf_s=1, allow_unaccepted_recalibration=True)
-                if fault == "later_dot":
-                    gate.stop()
-                    gate.start(((200, -100),), screen_size=(1000, 1000), onset_perf_s=1)
-                for ms in range(1000, 1111, 10):
-                    sample_ms = 1000 if fault == "duplicate" else ms
-                    x = .5 if fault != "moving" or ms % 20 == 0 else .8
-                    gate.observe(self.state(sample_ms, position=(x, .2)))
-                now = 1.11
-                if fault == "invalid":
-                    gate.observe(replace(self.state(1120), valid=False))
-                    now = 1.12
-                elif fault == "gap":
-                    gate.observe(self.state(1250, position=(.5, .2)))
-                    now = 1.25
-                elif fault == "stale":
-                    now = 1.25
-                self.assertIsNone(gate.status(now_s=now))
-                self.assertEqual(gate.recalibration.update_count, 0)
+        self.assertAlmostEqual(gate.recalibration.calibration.x_offset, -.001)
 
     def state(self, ms, position=(0.22, -0.12), **kwargs):
         return EyeTrackerState(
@@ -96,7 +69,7 @@ class AutomaticRecalibrationTests(unittest.TestCase):
         settings, gate = self.make_gate(enabled=False)
         self.feed(gate)
         self.assertEqual(gate.status(now_s=1.1), 1)
-        self.assertIsNone(gate.recalibration)
+        self.assertEqual(gate.recalibration.update_count, 0)
         self.assertEqual(settings.calibration.x_offset, 0)
 
     def test_top_level_flag_and_explicit_eye_tracking_override(self):
@@ -114,6 +87,66 @@ class AutomaticRecalibrationTests(unittest.TestCase):
         cfg['eye_tracking']['enabled'] = False
         with self.assertRaisesRegex(ValueError, 'requires eye_tracking.enabled=true'):
             load_eye_tracking_settings(cfg)
+
+    def test_c_key_fully_recenters_from_either_display_without_automatic_updates(self):
+        for source in ('task', 'preview'):
+            with self.subTest(source=source):
+                calibration = EyeCalibration(x_scale=2, y_scale=3, x_cross=.1, y_quad_xy=.2)
+                _, gate = self.make_gate(enabled=False, calibration=calibration)
+                session = object.__new__(TaskEyeTrackingSession)
+                session.recalibration = gate.recalibration
+                session._screen_geometry = ((600, 1000), 90)
+                state = self.state(1100)
+                session.get_state = Mock(return_value=state)
+                win = types.SimpleNamespace()
+                # One dot and its overlapping image count as one target.
+                set_recalibration_targets(win, [(200, -60), (200, -60)], onset_s=1)
+                event = Mock()
+                event.getKeys.return_value = ['c'] if source == 'task' else []
+                preview = object.__new__(ExperimenterPreview)
+                preview._recalibration_request = types.SimpleNamespace(value=1.1 if source == 'preview' else 0)
+                preview._last_recalibration_request = 0
+                with patch('time.perf_counter', return_value=1.11):
+                    self.assertTrue(poll_manual_recalibration(win, session, event=event, preview=preview))
+                    event.getKeys.return_value = []
+                    self.assertFalse(poll_manual_recalibration(win, session, event=event, preview=preview))
+                updated = session.calibration
+                self.assertAlmostEqual(updated.map_position(*state.smoothed_position)[0], .2)
+                self.assertAlmostEqual(updated.map_position(*state.smoothed_position)[1], -.1)
+                for key, value in asdict(calibration).items():
+                    if key not in ('x_offset', 'y_offset'):
+                        self.assertEqual(getattr(updated, key), value)
+                self.assertEqual(gate.recalibration.manual_update_count, 1)
+
+    def test_manual_requests_ignore_ambiguous_blank_old_or_invalid_gaze(self):
+        for fault in ('multiple', 'blank', 'old_request', 'old_sample', 'stale', 'invalid', 'nonfinite'):
+            with self.subTest(fault=fault):
+                _, gate = self.make_gate(enabled=False)
+                session = object.__new__(TaskEyeTrackingSession)
+                session.recalibration = gate.recalibration
+                session._screen_geometry = ((1000, 1000), 0)
+                sample = self.state(900 if fault == 'old_sample' else 1100)
+                if fault == 'invalid':
+                    sample = replace(sample, valid=False)
+                if fault == 'nonfinite':
+                    sample = replace(sample, x_smooth_px=float('nan'))
+                session.get_state = Mock(return_value=sample)
+                win = types.SimpleNamespace()
+                positions = [] if fault == 'blank' else [(200, -100)]
+                if fault == 'multiple':
+                    positions.append((-200, 100))
+                set_recalibration_targets(win, positions, onset_s=1)
+                preview = object.__new__(ExperimenterPreview)
+                preview._recalibration_request = types.SimpleNamespace(value=.9 if fault == 'old_request' else 1.11)
+                preview._last_recalibration_request = 0
+                event = Mock()
+                event.getKeys.return_value = []
+                with patch('time.perf_counter', return_value=1.2 if fault == 'stale' else 1.11):
+                    self.assertFalse(poll_manual_recalibration(win, session, event=event, preview=preview))
+                    # A rejected key is consumed, never applied to a later target.
+                    set_recalibration_targets(win, [(200, -100)], onset_s=1)
+                    self.assertFalse(poll_manual_recalibration(win, session, event=event, preview=preview))
+                self.assertEqual(gate.recalibration.update_count, 0)
 
     def test_rsvp_requires_accepted_fixation_and_corrects_only_once_per_bout(self):
         _, gate = self.make_gate(sustained=True)
@@ -223,9 +256,9 @@ class AutomaticRecalibrationTests(unittest.TestCase):
         self.assertFalse(gate.recalibration._history)
 
     def test_close_saves_once_and_gaze_preview_csv_share_updated_mapping(self):
-        for task_name, stop_error in product(('active_foraging', 'rsvp'), (None, OSError("STOP failed"))):
-            with self.subTest(task=task_name, stop_error=stop_error), tempfile.TemporaryDirectory() as tmp:
-                settings, gate = self.make_gate(sustained=task_name == 'rsvp')
+        for task_name, stop_error, manual in product(('active_foraging', 'rsvp'), (None, OSError("STOP failed")), (False, True)):
+            with self.subTest(task=task_name, stop_error=stop_error, manual=manual), tempfile.TemporaryDirectory() as tmp:
+                settings, gate = self.make_gate(sustained=task_name == 'rsvp', enabled=not manual)
                 settings = replace(settings, calibration_metadata={"custom_metadata": "preserved"})
                 tracker = Mock()
                 tracker.stop.side_effect = stop_error
@@ -245,12 +278,16 @@ class AutomaticRecalibrationTests(unittest.TestCase):
                             session._record_measurement(state)
                             session._update_preview(state)
                         self.assertEqual(gate.status(now_s=1.1), 1)
+                        if manual:
+                            self.assertTrue(gate.recalibration.recenter(
+                                self.state(1100), (200, -100), screen_size=(1000, 1000), now_s=1.1, onset_s=1,
+                            ))
                         self.assertFalse(logs.calibration_path.exists())
                         state = self.state(1110)
                         tracker.get_state.return_value = state
                         session._record_measurement(state)
                         session._update_preview(state)
-                        for actual, expected in zip(session.get_position(), (.219, -.119)):
+                        for actual, expected in zip(session.get_position(), (.2, -.1) if manual else (.219, -.119)):
                             self.assertAlmostEqual(actual, expected)
                         self.assertEqual(read_preview_gaze(session.preview_state, now_s=1.11),
                                          session.get_position())
@@ -263,7 +300,8 @@ class AutomaticRecalibrationTests(unittest.TestCase):
                     self.assertEqual(logs.calibration_path.read_bytes(), saved_bytes)
                     saved = json.loads(saved_bytes)["eye_tracker_calibration"]
                     self.assertEqual(saved["custom_metadata"], "preserved")
-                    self.assertEqual(saved["automatic_recalibration"]["update_count"], 1)
+                    self.assertEqual(saved["automatic_recalibration"]["update_count"], int(not manual))
+                    self.assertEqual(saved["manual_recalibration"]["update_count"], int(manual))
                     loaded = load_eye_tracking_settings({"eye_tracking": {
                         "enabled": True, "calibration_file": str(logs.calibration_path),
                     }})
@@ -272,7 +310,7 @@ class AutomaticRecalibrationTests(unittest.TestCase):
                     with (logs.session_dir / "eye_tracking.csv").open() as handle:
                         rows = list(csv.DictReader(handle))
                     self.assertEqual(float(rows[0]["x_screen_px"]), 220)
-                    self.assertEqual(float(rows[-1]["x_screen_px"]), 219)
+                    self.assertEqual(float(rows[-1]["x_screen_px"]), 200 if manual else 219)
                     tracker.stop.assert_called_once()
 
 

@@ -179,10 +179,11 @@ class TaskEyeTrackingSession:
             "saved_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
             "completion_status": "complete",
             "automatic_recalibration": {
-                "update_count": self.recalibration.update_count,
+                "update_count": self.recalibration.update_count - self.recalibration.manual_update_count,
                 "lookback_s": self.recalibration.LOOKBACK_S,
                 "adjustment_fraction": self.recalibration.ADJUSTMENT_FRACTION,
             },
+            "manual_recalibration": {"update_count": self.recalibration.manual_update_count},
         }
         saved.pop("interruption_error", None)
         if self._screen_geometry is not None:

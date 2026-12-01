@@ -74,6 +74,7 @@ from .touch_input import (
     TouchHoldTracker,
 )
 from .dot_fixation import FIXATION_UNAVAILABLE
+from .automatic_recalibration import set_recalibration_targets
 from .initiation import build_initiation_cue_image
 from .participant_view import ParticipantView
 from .afc_geometry import prepare_afc_placement
@@ -2389,6 +2390,11 @@ def present_trial_with_persistent_dots(
         nonlocal preview_option_phase, first_option_flip_perf_ns
         visible_indices = set(visible_indices)
         if is_active_foraging:
+            set_recalibration_targets(
+                win, ([item["pos"] for item in dot_records]
+                      + [positions[index - 1] for index in visible_indices]) if option_phase else [],
+                onset_s=timing.actual_perf_s,
+            )
             for index in sorted(visible_option_indices - visible_indices):
                 logger.log_frame_flip(
                     trial_num=trial_num, event=f"option_{index}_off",
@@ -3130,14 +3136,13 @@ def present_trial_with_persistent_dots(
             before_flip_callback=before_flip_callback,
         )
 
-    def _start_dot_fixation(timing, targets, *, first_option_alone=False):
+    def _start_dot_fixation(timing, targets):
         if dot_fixation_gate is not None:
             fixation_positions[:] = targets
             dot_fixation_gate.start(
                 targets,
                 screen_size=subject_size,
                 onset_perf_s=timing.actual_perf_s,
-                allow_unaccepted_recalibration=is_active_foraging and first_option_alone,
             )
 
     def _begin_choice_delay(offset_target):
@@ -3390,7 +3395,7 @@ def present_trial_with_persistent_dots(
                 )
                 if dot_timing is None:
                     return _interrupted_result()
-                _start_dot_fixation(dot_timing, [pos], first_option_alone=idx == 1)
+                _start_dot_fixation(dot_timing, [pos])
                 _record_option_scene(dot_timing, [])
                 dot_perf = dot_timing.actual_perf_s
                 _set_initiation_time(perf_ns=dot_timing.actual_perf_ns)
@@ -3529,7 +3534,7 @@ def present_trial_with_persistent_dots(
             )
             if dot_timing is None:
                 return _interrupted_result()
-            _start_dot_fixation(dot_timing, list(positions), first_option_alone=len(positions) == 1)
+            _start_dot_fixation(dot_timing, list(positions))
             _record_option_scene(dot_timing, [])
             dot_perf = dot_timing.actual_perf_s
             _set_initiation_time(perf_ns=dot_timing.actual_perf_ns)

@@ -79,6 +79,7 @@ from bin.touch_input import (
 )
 from bin.pump_control import PumpPulseControl
 from bin.logger import SessionLogBundle, option_position_columns, option_position_values
+from bin.automatic_recalibration import OffsetRecalibration, poll_manual_recalibration
 from bin.network_events import load_network_event_settings
 from bin.task_lifecycle import USER_EXIT_CODE
 import numpy as np
@@ -316,6 +317,11 @@ def run_task(
         )
         if wait_for_saccade_on_dot else None
     )
+    recalibration = dot_fixation_gate.recalibration if dot_fixation_gate is not None else None
+    if recalibration is None and eye_tracking_config is not None:
+        recalibration = OffsetRecalibration(
+            eye_tracking_config.calibration, max_gap_s=eye_tracking_config.uart.max_sample_age_s,
+        )
     resolved_subject = "" if subject is None else str(subject).strip()
     freq_space_tsv = resolve_subject_mapped_value(
         freq_space_tsv,
@@ -366,7 +372,7 @@ def run_task(
         network_events_config=network_events_config,
         eye_tracking_config=eye_tracking_config,
         on_eye_state=dot_fixation_gate.observe if dot_fixation_gate is not None else None,
-        eye_recalibration=dot_fixation_gate.recalibration if dot_fixation_gate is not None else None,
+        eye_recalibration=recalibration,
         output_root=output_dir,
         task_name="active_foraging",
         config_name=resolved_config_name,
@@ -837,6 +843,8 @@ def run_task(
             experimenter_preview.poll_settings_keyboard()
         if service_sync:
             utils.service_sync_bar(win)
+        poll_manual_recalibration(win, session_logs.eye_tracking, event=event,
+                                  preview=experimenter_preview, message_logger=msg_logger)
         manual_reward_requested = False
         try:
             if allow_manual_reward:

@@ -18,7 +18,7 @@ The experimenter preview offers compact numeric controls shared by all reward ta
 | Hold interval | Touch-and-hold | Seconds of continuous contact between rewards |
 | Fix interval | Eye calibration and video with eye tracking/reward enabled | Fixation reward interval in seconds |
 | Reward interval | Video with reward output but no eye tracking | Seconds between reward onsets |
-| Fix radius | Eye calibration | Radius as a fraction of the shorter subject-scene dimension |
+| Fix radius | Eye calibration | `fixation_window` radius in subject-display pixels |
 | Fix radius | Active foraging with fixation gating | `fixation_window_radius` in subject-display pixels; applies next trial |
 
 Click a control to edit; typing replaces the value, Enter confirms, and Esc cancels
@@ -1308,7 +1308,7 @@ with either calibration window focused. Each keypress moves it by 2.5% of the su
 height, stopping at the screen edges. Plain 8/6/2/4 also work. Moving the target resets auto-reward
 fixation history just as clicking does. When the subject looks at the target, **Z** (or **Add point**)
 captures the current valid, smoothed eye position and refits the quadratic transform using all points collected
-in this calibration session. A persistent red dot marks each captured target on both displays. One point
+in this calibration session. A persistent red dot marks each captured target on the experimenter preview only. One point
 changes only offsets. Two points adjust the measured direction and rotate the unmeasured direction with it,
 preserving its sensitivity and the mapping's handedness. This avoids the flat-line collapse that can occur
 when the unmeasured direction stays fixed during a camera-axis rotation.
@@ -1375,11 +1375,15 @@ Reward and fixation settings:
   The preview indicates when reward output is disabled; `--raspi` enables it for a direct launch with a test config.
 - `pump_pulse_time_seconds` defaults to 0.25. Pulses use software timing and log actual on/off times.
   The pump is cleared on exit or exceptions, before UART/camera shutdown.
-- `fixation_radius` sets the allowed distance from the target as a fraction of the shorter
-  subject-scene dimension (default 0.025). For example, on a `1600x2560` scene, `0.025`
-  means a 40-pixel radius. It is configurable and editable through **Fix radius**.
-  If omitted, legacy `fix_diameter` is divided by two (legacy default 0.05);
-  an explicit `fixation_radius` takes precedence.
+- `fixation_window` sets the allowed distance from the target as a **radius in
+  subject-display pixels**, matching the units of `fixation_window_radius` in other
+  tasks. The supplied configs use `300`, meaning a 300-pixel radius. **Fix radius**
+  edits and their logs also use pixels. Saved acceptance metadata records
+  `fixation_window`, its pixel units and radius interpretation.
+  Older configs retain their physical window: if `fixation_window` is omitted,
+  `fixation_radius` is a fraction of the shorter scene dimension; otherwise legacy
+  `fix_diameter` is halved (default 0.05). These legacy fractions are converted to
+  pixels using the realized subject scene, including windowed and rotated displays.
 - Press **A** to toggle automatic rewards; the mode starts **off**. The preview shows ON/OFF and both
   fixation percentages. `reward_interval` defaults to **2 seconds** and must exceed the pump pulse duration.
   Each automatic reward requires **more than 95% fixation during the past 100 ms** and **more than 80%

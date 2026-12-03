@@ -152,6 +152,41 @@ class CalibrationAutoRewardTests(unittest.TestCase):
                 self.assertTrue(policy._in_window((0, 0.2)))
                 self.assertFalse(policy._in_window((0.10001, 0)))
 
+    def test_pixel_window_has_same_circular_radius_across_scene_sizes_and_targets(self):
+        for screen_size in ((1000, 500), (500, 1000), (1600, 2560)):
+            for fixation in ((0, 0), (0.1, -0.1)):
+                with self.subTest(screen_size=screen_size, fixation=fixation):
+                    policy = CalibrationAutoReward(
+                        reward_interval=1, calibration=EyeCalibration(x_scale=1, y_scale=1),
+                        fixation=fixation, screen_size=screen_size, max_sample_age_s=0.15,
+                        fixation_window=300, fixation_radius=0.01, fix_diameter=0.01,
+                    )
+                    self.assertEqual(policy.fixation_window, 300)
+                    for dx, dy, expected in (
+                        (299, 0, True), (0, -299, True), (301, 0, False),
+                        (0, -301, False), (200, 200, True), (220, 220, False),
+                    ):
+                        position = (fixation[0] + dx / screen_size[0],
+                                    fixation[1] + dy / screen_size[1])
+                        self.assertEqual(policy._in_window(position), expected)
+                    self.assertTrue(policy.configure(fixation_window=150, now_s=0))
+                    self.assertEqual(policy.fixation_window, 150)
+
+    def test_pixel_window_edits_validate_atomically_and_reset_reward_history(self):
+        policy = self.make_policy()
+        policy.toggle(now_s=0)
+        self.feed(policy, 0, 1000)
+        for invalid in (0, -1, float("nan"), float("inf"), "invalid"):
+            with self.subTest(radius=invalid), self.assertRaisesRegex(ValueError, "fixation_window"):
+                policy.configure(reward_interval=0.3, fixation_window=invalid, now_s=1)
+            self.assertEqual(policy.reward_interval, 1)
+            self.assertEqual(policy.fixation_window, 25)
+            self.assertTrue(policy.status(now_s=1).due)
+        self.assertTrue(policy.try_configure(fixation_window=300, now_s=1))
+        self.assertFalse(policy.status(now_s=1).due)
+        self.feed(policy, 1001, 2001)
+        self.assertTrue(policy.status(now_s=2.001).due)
+
     def test_radius_changes_reset_both_windows_and_reject_prechange_samples(self):
         policy = self.make_policy()
         policy.toggle(now_s=0)

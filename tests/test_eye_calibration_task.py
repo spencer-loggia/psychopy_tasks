@@ -55,6 +55,7 @@ def load_task():
         },
     ), patch.object(bin, "utils", utils, create=True):
         spec.loader.exec_module(module)
+    module.subject_visual = psychopy.visual
     return module
 
 
@@ -200,9 +201,6 @@ class EyeCalibrationTaskTests(unittest.TestCase):
             EyeTrackerState(valid=True, frame_sequence=i + 1, x_smooth_px=raw[0], y_smooth_px=raw[1])
             for i, (_, _, _, _, raw) in enumerate(frames)
         ]
-        marker_positions = []
-        marker = task.visual.Circle.return_value
-        marker.draw.side_effect = lambda: marker_positions.append(marker.pos)
         with tempfile.TemporaryDirectory() as tmp, patch.object(
             task, "ExperimenterPreview", return_value=preview
         ), patch.object(task, "UARTEyeTracker", return_value=tracker):
@@ -224,8 +222,7 @@ class EyeCalibrationTaskTests(unittest.TestCase):
         last = preview.set_calibration_gains.call_args.kwargs
         self.assertAlmostEqual(last["x_scale"], x_gain)
         self.assertAlmostEqual(last["y_scale"], y_gain)
-        self.assertEqual(task.visual.Circle.call_args.kwargs["fillColor"], (1, -1, -1))
-        self.assertEqual(marker_positions[-4:], [(0, 0), (80, -180), (320, 60), (400, -120)])
+        task.subject_visual.Circle.assert_not_called()
 
     def test_six_nonlinear_captures_save_reload_and_drive_preview_from_affine_start(self):
         task = self.task
@@ -296,7 +293,7 @@ class EyeCalibrationTaskTests(unittest.TestCase):
                     saved = json.loads(path.read_text())["eye_tracker_calibration"]
                 self.assertEqual(saved["calibration_points"], [])
                 self.assertEqual((saved["x_offset"], saved["y_offset"]), (0, 0))
-                self.assertEqual(task.visual.Circle.return_value.draw.call_count, 1)
+                task.subject_visual.Circle.assert_not_called()
                 self.assertEqual(preview.set_calibration_gains.call_count, 2)
 
     def test_queued_point_edits_keep_order_and_capture_target_despite_delivery_delay(self):
@@ -586,7 +583,20 @@ class EyeCalibrationTaskTests(unittest.TestCase):
             with self.subTest(source=source):
                 self._exercise_auto_reward(source)
 
-    def _exercise_auto_reward(self, source):
+    def test_pixel_window_gates_actual_pump_pulses_for_off_center_and_invalid_gaze(self):
+        # Default software rotation makes the subject scene 600px wide:
+        # x_scale=.005 maps these raw positions to 297, 300 and 303 pixels.
+        for x_px, invalid_reason, expected in (
+            (99, None, 3), (100, None, 3), (101, None, 0),
+            (0, "blink", 0), (0, "lost", 0), (0, "stale", 0),
+            (0, "uart_error", 0),
+        ):
+            with self.subTest(x_px=x_px, invalid_reason=invalid_reason):
+                self._exercise_auto_reward(
+                    "main", x_px=x_px, invalid_reason=invalid_reason, expected_rewards=expected,
+                )
+
+    def _exercise_auto_reward(self, source, *, x_px=0, invalid_reason=None, expected_rewards=3):
         task = self.task
         win = Mock(size=(800, 600))
         main = ScreenGeometry(index=0, name="main", width=800, height=600, x=0, y=0)
@@ -596,7 +606,8 @@ class EyeCalibrationTaskTests(unittest.TestCase):
         outputs.validate_bit.return_value = 0
         clock = [100.0]
         current = [EyeTrackerState(
-            timestamp_perf_s=100, frame_sequence=1, valid=True, rejection_reason=None
+            timestamp_perf_s=100, frame_sequence=1, x_smooth_px=x_px,
+            valid=invalid_reason is None, rejection_reason=invalid_reason,
         )]
         consumer = [None]
 
@@ -652,11 +663,12 @@ class EyeCalibrationTaskTests(unittest.TestCase):
         ), patch.object(task.core, "wait", side_effect=advance):
             path = task.run_task(
                 output_dir=tmp, fullscreen=False, raspi=True,
-                reward_interval=0.3, pump_pulse_time_seconds=0.15,
+                reward_interval=0.3, pump_pulse_time_seconds=0.15, fixation_window=300,
             )
             saved = json.loads(path.read_text())["eye_tracker_calibration"]
-        self.assertEqual(len(onsets), 3)
-        self.assertGreaterEqual(onsets[0], 100.4)
+        self.assertEqual(len(onsets), expected_rewards)
+        if onsets:
+            self.assertGreaterEqual(onsets[0], 100.4)
         for first, second in zip(onsets, onsets[1:]):
             self.assertAlmostEqual(second - first, 0.3, delta=0.021)
         statuses = [c.kwargs["status_text"] for c in preview.show_calibration_state.call_args_list]
@@ -668,7 +680,15 @@ class EyeCalibrationTaskTests(unittest.TestCase):
         self.assertEqual(saved["fixation_acceptance"]["interval_fraction_threshold"], 0.80)
         self.assertEqual(saved["fixation_acceptance"]["window_mode"], "rolling")
         self.assertTrue(saved["fixation_acceptance"]["reset_on_reward"])
+        self.assertEqual(saved["fixation_acceptance"]["fixation_window"], 300)
+        self.assertEqual(outputs.write.call_args.args, (0, False))
         tracker.stop.assert_called_once()
+
+    def test_invalid_pixel_window_is_rejected_before_hardware_or_windows(self):
+        for radius in (0, -1, float("nan"), float("inf"), "invalid"):
+            with self.subTest(radius=radius), self.assertRaisesRegex(ValueError, "fixation_window"):
+                self.task.run_task(fixation_window=radius)
+        self.task.utils.setup_task_window.assert_not_called()
 
     def test_invalid_auto_reward_interval_is_rejected_before_hardware_or_windows(self):
         for interval in (0, -1, float("nan"), float("inf"), 0.25):
@@ -702,7 +722,10 @@ class EyeCalibrationTaskTests(unittest.TestCase):
                 self.assertEqual(saved["fixation_radius"], expected)
                 self.assertEqual(saved["fix_diameter"], 2 * expected)
                 self.assertEqual(saved["radius_units"], "fraction_of_shorter_subject_scene_dimension")
-                self.assertEqual(control.settings.values["fixation_radius"], expected)
+                self.assertEqual(saved["fixation_window"], expected * 600)
+                self.assertEqual(saved["window_units"], "subject_display_pixels")
+                self.assertEqual(saved["window_measure"], "radius")
+                self.assertEqual(control.settings.values["fixation_window_radius"], expected * 600)
 
     def test_reward_edits_reset_history_change_radius_and_save_timestamped_changes(self):
         task = self.task
@@ -752,7 +775,7 @@ class EyeCalibrationTaskTests(unittest.TestCase):
                 clock[0] = 101
                 control.settings.request("reward_interval", 0.4)
                 clock[0] = 101.01
-                control.settings.request("fixation_radius", 0.1)
+                control.settings.request("fixation_window_radius", 60)
                 self.assertEqual((policy.reward_interval, policy.fixation_radius), (1, 0.02))
                 clock[0] = 101.05
             elif win.flip.call_count == 2:
@@ -775,7 +798,7 @@ class EyeCalibrationTaskTests(unittest.TestCase):
         ), patch.object(task.time, "perf_counter_ns", side_effect=lambda: round(clock[0] * 1e9)):
             path = task.run_task(
                 output_dir=tmp, fullscreen=False, reward_interval=1,
-                fixation_radius=0.02, pump_pulse_time_seconds=0.1,
+                fixation_window=12, pump_pulse_time_seconds=0.1,
             )
             saved = json.loads(path.read_text())["eye_tracker_calibration"]["fixation_acceptance"]
             with (path.parent / "message_log.tsv").open() as stream:
@@ -785,6 +808,7 @@ class EyeCalibrationTaskTests(unittest.TestCase):
         self.assertEqual(saved["reward_interval"], 0.4)
         self.assertEqual(saved["fixation_radius"], 0.1)
         self.assertEqual(saved["fix_diameter"], 0.2)
+        self.assertEqual(saved["fixation_window"], 60)
         self.assertIn("0.4s:", preview.show_calibration_state.call_args.kwargs["status_text"])
         audits = [
             (json.loads(row["message"].removeprefix("live_setting ")), int(row["task_time_ns"]))
@@ -794,12 +818,12 @@ class EyeCalibrationTaskTests(unittest.TestCase):
         self.assertEqual(
             [(entry["name"], entry["new_value"], timestamp - initial_time)
              for entry, timestamp in audits if entry["phase"] == "confirmed"],
-            [("reward_interval", 0.4, 1_000_000_000), ("fixation_radius", 0.1, 1_010_000_000)],
+            [("reward_interval", 0.4, 1_000_000_000), ("fixation_window_radius", 60, 1_010_000_000)],
         )
         self.assertEqual(
             [(entry["name"], entry["new_value"], timestamp - initial_time)
              for entry, timestamp in audits if entry["phase"] == "applied"],
-            [("reward_interval", 0.4, 1_050_000_000), ("fixation_radius", 0.1, 1_050_000_000)],
+            [("reward_interval", 0.4, 1_050_000_000), ("fixation_window_radius", 60, 1_050_000_000)],
         )
 
     def _exercise_hotkeys(self, source, valid):
@@ -1080,6 +1104,7 @@ class EyeCalibrationTaskTests(unittest.TestCase):
             "initial_y_scale": -0.004,
             "reward_interval": 1.5,
             "fixation_radius": 0.07,
+            "fixation_window": 300,
             "video_files": ["attention.mp4"],
             "video_size": [120, 80],
             "clip_duration_seconds": 3.5,
@@ -1097,6 +1122,7 @@ class EyeCalibrationTaskTests(unittest.TestCase):
         initial = run.call_args.kwargs["initial_calibration"]
         self.assertEqual(run.call_args.kwargs["reward_interval"], 1.5)
         self.assertEqual(run.call_args.kwargs["fixation_radius"], 0.07)
+        self.assertEqual(run.call_args.kwargs["fixation_window"], 300)
         self.assertEqual(
             (initial.x_scale, initial.y_scale, initial.x_offset, initial.y_offset),
             (0.003, -0.004, 0.0, 0.0),
@@ -1120,7 +1146,9 @@ class EyeCalibrationTaskTests(unittest.TestCase):
                         self.task.main()
                 self.assertIs(run.call_args.kwargs["raspi"], enabled)
                 self.assertEqual(run.call_args.kwargs["pump_pin"], 0)
-                self.assertEqual(run.call_args.kwargs["pump_pulse_time_seconds"], 0.25)
+                task_config = json.loads((root / entry["config"]).read_text())
+                self.assertEqual(run.call_args.kwargs["pump_pulse_time_seconds"], task_config["pump_pulse_time_seconds"])
+                self.assertEqual(run.call_args.kwargs["fixation_window"], 300)
 
 
 if __name__ == "__main__":

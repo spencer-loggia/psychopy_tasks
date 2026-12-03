@@ -15,7 +15,7 @@ _project_root = Path(__file__).resolve().parents[1]
 if str(_project_root) not in sys.path:
     sys.path.insert(0, str(_project_root))
 
-from psychopy import core, event, visual, logging as pylogging
+from psychopy import core, event, logging as pylogging
 from bin import utils
 from bin.config import load_config
 from bin.daqc2_outputs import DAQC2DigitalOutputs
@@ -23,6 +23,7 @@ from bin.eye_calibration_keys import CALIBRATION_KEYS, fixation_key_steps
 from bin.eye_calibration_fit import QuadraticCalibrationFit
 from bin.eye_calibration_preview import _make_fixation_cross, _draw_fixation_cross
 from bin.eye_calibration_reward import CalibrationAutoReward
+from bin.fixation_reward import _positive_finite_setting
 from bin.eye_calibration_video import CalibrationVideoClips
 from bin.buffered_video import DEFAULT_BUFFER_BYTES
 from bin.video_playback import SharedVideoFrameBuffer, make_rgb_video_stim, upload_rgb_texture
@@ -33,7 +34,7 @@ from bin.eye_tracking import (
     EyeCalibration,
     EyeFilterConfig,
     calibration_payload,
-    fraction_position_within_diameter,
+    fraction_distance_px,
     fraction_to_pixels,
 )
 from bin.pump_control import PumpPulseControl
@@ -154,6 +155,7 @@ def run_task(
     y_scale_limits=(-0.02, 0.02),
     fix_diameter=0.05,
     fixation_radius=None,
+    fixation_window=None,
     reward_interval=2.0,
     raspi=False,
     daq_address=0,
@@ -186,12 +188,15 @@ def run_task(
         raise ValueError("reward_interval must be positive and finite")
     if reward_interval <= pump_pulse_time_seconds:
         raise ValueError("reward_interval must be longer than pump_pulse_time_seconds")
-    # Legacy diameter configs retain their physical acceptance window.
-    fixation_radius = float(fix_diameter) / 2 if fixation_radius is None else float(fixation_radius)
-    pump_control = PumpPulseControl(
-        pump_pulse_time_seconds, reward_interval=reward_interval,
-        fixation_radius=fixation_radius, boundary="update", interval_label="Fix interval",
-    )
+    # Validate before opening hardware; convert legacy fractions once the
+    # realized subject-display geometry is available.
+    if fixation_window is not None:
+        fixation_window = _positive_finite_setting(fixation_window, "fixation_window")
+    else:
+        fixation_radius = _positive_finite_setting(
+            float(fix_diameter) / 2 if fixation_radius is None else fixation_radius,
+            "fixation_radius",
+        )
     for limits in (x_scale_limits, y_scale_limits):
         if (
             len(limits) != 2
@@ -228,7 +233,6 @@ def run_task(
         task_name="calibrate_eye_tracker",
         config_name=config_name,
         auto_flush=False,
-        live_settings=pump_control.settings if pump_control is not None else None,
     )
     logger, msg_logger = session_logs.event_logger, session_logs.message_logger
     main_win = preview = tracker = None
@@ -273,6 +277,9 @@ def run_task(
                 "calibration_points": [asdict(point) for point in point_fit.points],
                 "completion_status": "interrupted" if error else "complete",
                 "fixation_acceptance": {
+                    "fixation_window": fixation_window,
+                    "window_units": "subject_display_pixels",
+                    "window_measure": "radius",
                     "fix_diameter": 2 * fixation_radius,
                     "fixation_radius": fixation_radius,
                     "radius_units": "fraction_of_shorter_subject_scene_dimension",
@@ -347,6 +354,19 @@ def run_task(
         )
         rotation = software_stimulus_rotation(main_screen.rotation)
         subject_size = oriented_size(main_size, rotation)
+        auto_reward = CalibrationAutoReward(
+            reward_interval=reward_interval, calibration=calibration,
+            fixation=fixation, screen_size=subject_size, fixation_radius=fixation_radius,
+            fixation_window=fixation_window, max_sample_age_s=uart_config.max_sample_age_s,
+        )
+        fixation_window = auto_reward.fixation_window
+        fixation_radius = auto_reward.fixation_radius
+        pump_control = PumpPulseControl(
+            pump_pulse_time_seconds, reward_interval=reward_interval,
+            fixation_window_radius=fixation_window, boundary="update", interval_label="Fix interval",
+        )
+        session_logs.live_settings = pump_control.settings
+        pump_control.settings.log_initial(msg_logger)
         preview = ExperimenterPreview(
             experimenter_screen,
             task_label=config_name,
@@ -380,11 +400,6 @@ def run_task(
             "INFO",
             f"calibration_geometry native={main_size} subject={subject_size} rotation={rotation}",
         )
-        auto_reward = CalibrationAutoReward(
-            reward_interval=reward_interval, calibration=calibration,
-            fixation=fixation, screen_size=subject_size, fixation_radius=fixation_radius,
-            max_sample_age_s=uart_config.max_sample_age_s,
-        )
         main_bg = utils.make_bg_rect(main_win, bg)
         cross = _make_fixation_cross(
             main_win,
@@ -394,10 +409,6 @@ def run_task(
         )
         for part in cross:
             part.ori = rotation
-        calibration_dot = visual.Circle(
-            main_win, radius=5, fillColor=(1, -1, -1), lineColor=None,
-            units="pix", autoLog=False,
-        )
 
         def should_exit():
             nonlocal exit_requested
@@ -432,11 +443,6 @@ def run_task(
                 video_stim.draw()
             else:
                 _draw_fixation_cross(cross, position, attention_started_s=attention_started_s)
-            for point in point_fit.points:
-                calibration_dot.pos = rotate_centered_point(
-                    fraction_to_pixels(point.target_fraction, subject_size), rotation,
-                )
-                calibration_dot.draw()
             main_win.flip()
             preview.show_calibration_state(
                 eye_fraction=eye_fraction, eye_valid=latest_state.valid,
@@ -449,7 +455,8 @@ def run_task(
 
         def apply_reward_settings(values, timestamp_ns):
             return auto_reward.try_configure(
-                reward_interval=values["reward_interval"], fixation_radius=values["fixation_radius"],
+                reward_interval=values["reward_interval"],
+                fixation_window=values["fixation_window_radius"],
                 now_s=timestamp_ns / 1e9,
             ) is not None
 
@@ -474,7 +481,9 @@ def run_task(
             # UI edits are polled only between pulses, without waiting for the
             # preview. A changed interval/radius starts fresh fixation history.
             values = pump_control.settings.apply_pending(msg_logger, on_apply=apply_reward_settings)
-            reward_interval, fixation_radius = values["reward_interval"], values["fixation_radius"]
+            reward_interval = values["reward_interval"]
+            fixation_window = values["fixation_window_radius"]
+            fixation_radius = auto_reward.fixation_radius
             latest_state = tracker.get_state()
             if gain_anchor_px is None and latest_state.valid:
                 # Hold one reference throughout slider drags. Capturing a point
@@ -580,12 +589,9 @@ def run_task(
                     f"calibration_controls fixation={fixation} calibration={asdict(calibration)}",
                 )
             eye_fraction = calibration.map_position(*latest_state.smoothed_position)
-            in_window = latest_state.valid and fraction_position_within_diameter(
-                eye_fraction,
-                fixation,
-                diameter_fraction=2 * fixation_radius,
-                screen_size=subject_size,
-            )
+            in_window = latest_state.valid and fraction_distance_px(
+                eye_fraction, fixation, subject_size,
+            ) <= fixation_window
             auto_count = int(controls.get("auto_reward_count", 0))
             toggle_count = max(main_keys.count("a"), auto_count - last_auto_reward_count)
             last_auto_reward_count = auto_count
@@ -745,6 +751,7 @@ def main():
         y_scale_limits=cfg.get("y_scale_limits", (-0.02, 0.02)),
         fix_diameter=float(cfg.get("fix_diameter", 0.05)),
         fixation_radius=(None if cfg.get("fixation_radius") is None else float(cfg["fixation_radius"])),
+        fixation_window=(None if cfg.get("fixation_window") is None else float(cfg["fixation_window"])),
         reward_interval=float(cfg.get("reward_interval", cfg.get("fix_accept_time") or 2)),
         raspi=args.raspi if args.raspi is not None else cfg.get("raspi", False),
         daq_address=int(daq.get("address", cfg.get("daq_address", 0))),

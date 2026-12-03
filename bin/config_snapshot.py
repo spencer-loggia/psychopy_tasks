@@ -220,7 +220,9 @@ def build_task_config_snapshot(
             result.pop("fixation_size", None)
         if "reward_interval" in result:
             result.pop("fix_accept_time", None)
-        if result.get("fixation_radius") is not None:
+        if result.get("fixation_window") is not None:
+            _drop(result, {"fixation_radius", "fix_diameter"})
+        elif result.get("fixation_radius") is not None:
             result.pop("fix_diameter", None)
 
     return result

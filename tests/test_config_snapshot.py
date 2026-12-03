@@ -133,6 +133,10 @@ class ConfigSnapshotTests(unittest.TestCase):
         cfg["eye_tracking"]["enabled"] = False
         self.assertEqual(self.snapshot(cfg, "calibrate_eye_tracker"), cfg)
 
+    def test_calibration_pixel_window_supersedes_legacy_fraction_settings(self):
+        cfg = {"fixation_window": 300, "fixation_radius": 0.025, "fix_diameter": 0.05}
+        self.assertEqual(self.snapshot(cfg, "calibrate_eye_tracker"), {"fixation_window": 300})
+
     def test_sync_pin_stays_when_sync_enabled_even_without_daq(self):
         cfg = {"raspi": False, "sync_pin": 18, "sync_bar": {"enabled": True, "height": 40,
                "interval_mean_seconds": 2, "interval_variance_seconds": .4}}

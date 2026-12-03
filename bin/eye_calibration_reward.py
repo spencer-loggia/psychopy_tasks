@@ -17,7 +17,7 @@ class CalibrationAutoReward(FixationAutoReward):
 
     def __init__(
         self, *, reward_interval, calibration, fixation, screen_size,
-        fix_diameter=None, fixation_radius=None, max_sample_age_s,
+        fix_diameter=None, fixation_radius=None, fixation_window=None, max_sample_age_s,
     ):
         super().__init__(
             reward_interval=reward_interval, calibration=calibration,
@@ -25,11 +25,21 @@ class CalibrationAutoReward(FixationAutoReward):
         )
         self._fixation = tuple(fixation)
         self._screen_size = tuple(screen_size)
-        if fixation_radius is None:
+        if fixation_window is not None:
+            fixation_radius = self._radius_fraction(fixation_window)
+        elif fixation_radius is None:
             fixation_radius = _positive_finite_setting(fix_diameter, "fix_diameter") / 2
         self.fixation_radius = _positive_finite_setting(
             fixation_radius, "fixation_radius",
         )
+
+    @property
+    def fixation_window(self):
+        """Acceptance radius in subject-display pixels, as in other tasks."""
+        return self.fixation_radius * min(self._screen_size)
+
+    def _radius_fraction(self, fixation_window):
+        return _positive_finite_setting(fixation_window, "fixation_window") / min(self._screen_size)
 
     def _update_settings(self, settings):
         changed = super()._update_settings(settings)
@@ -39,20 +49,24 @@ class CalibrationAutoReward(FixationAutoReward):
             changed = True
         return changed
 
-    def configure(self, *, reward_interval=None, fixation_radius=None, now_s):
+    def configure(self, *, reward_interval=None, fixation_radius=None, fixation_window=None, now_s):
         """Set interval/radius atomically, waiting for an in-flight observation.
 
-        Radius is a fraction of the shorter subject-screen dimension. Explicit
-        radius takes precedence over legacy diameter in the constructor.
+        ``fixation_window`` is a pixel radius and takes precedence over the
+        legacy screen-fraction ``fixation_radius``.
         """
+        if fixation_window is not None:
+            fixation_radius = self._radius_fraction(fixation_window)
         return self._configure(
             {"reward_interval": reward_interval, "fixation_radius": fixation_radius},
             now_s=now_s, blocking=True,
         )
 
-    def try_configure(self, *, reward_interval=None, fixation_radius=None,
+    def try_configure(self, *, reward_interval=None, fixation_radius=None, fixation_window=None,
                       now_s, before_update=None):
         """Nonblocking :meth:`configure`; see the base callback/return contract."""
+        if fixation_window is not None:
+            fixation_radius = self._radius_fraction(fixation_window)
         return self._configure(
             {"reward_interval": reward_interval, "fixation_radius": fixation_radius},
             now_s=now_s, blocking=False, before_update=before_update,

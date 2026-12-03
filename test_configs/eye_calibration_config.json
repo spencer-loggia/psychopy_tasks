@@ -70,7 +70,7 @@
   "video_buffer_megabytes": 16,
   "ffprobe": "ffprobe",
   "seed": null,
-  "fixation_radius": 0.025,
+  "fixation_window": 300,
   "sync_bar": {
     "enabled": false,
     "height": 20,

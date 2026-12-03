@@ -7,6 +7,8 @@ import math
 from multiprocessing import shared_memory
 import queue
 import random
+import shutil
+import subprocess
 import sys
 import tempfile
 import threading
@@ -356,6 +358,58 @@ class VideoPlaybackTests(unittest.TestCase):
 
     def test_decode_worker_seeks_before_consuming_and_discards_stale_pts(self):
         self._exercise_decode_worker((0, 0, 2, 2), "crop=2:2:0:0")
+
+    def test_odd_rgb_copy_removes_only_explicit_even_padding(self):
+        for width, height in ((175, 175), (175, 150), (150, 175), (150, 150)):
+            with self.subTest(size=(width, height)):
+                decoded_width, decoded_height = width + width % 2, height + height % 2
+                row_stride = decoded_width * 3 + 8
+                pixels = np.full((decoded_height, row_stride), 255, dtype=np.uint8)
+                expected = np.arange(height * width * 3, dtype=np.uint8).reshape(height, width, 3)
+                pixels[:height, :width * 3] = expected.reshape(height, width * 3)
+                image = Mock()
+                image.get_pixel_format.return_value = "rgb24"
+                image.get_size.return_value = (decoded_width, decoded_height)
+                image.get_linesizes.return_value = (row_stride,)
+                image.to_memoryview.return_value = (memoryview(pixels),)
+                target = np.empty_like(expected)
+                copy_ffpyplayer_rgb24(image, target, padded_to_even=True)
+                np.testing.assert_array_equal(target, expected)
+                for wrong_size in ((width - 1, height - 1), (decoded_width + 2, decoded_height)):
+                    image.get_size.return_value = wrong_size
+                    with self.assertRaisesRegex(RuntimeError, "frame size"):
+                        copy_ffpyplayer_rgb24(image, target, padded_to_even=True)
+
+    @unittest.skipUnless(
+        shutil.which("ffmpeg") and importlib.util.find_spec("ffpyplayer"),
+        "requires ffmpeg and ffpyplayer for real decoder regression",
+    )
+    def test_real_decoder_preserves_requested_odd_and_even_frame_sizes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "source.mp4"
+            subprocess.run([
+                "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+                "-f", "lavfi", "-i", "testsrc2=size=320x240:rate=24",
+                "-t", "1", "-c:v", "mpeg4", "-pix_fmt", "yuv420p", str(source),
+            ], check=True, capture_output=True, timeout=20)
+            for width, height in ((175, 175), (175, 150), (150, 175), (150, 150), (240, 240)):
+                with self.subTest(size=(width, height)):
+                    stream = BufferedVideoFrameStream(
+                        video_path=source, source_size=(320, 240), crop_bounds=(40, 0, 280, 240),
+                        output_size=(width, height), clip_start_s=0.25, frame_count=3,
+                        frame_rate=24, seek_timeout_s=10, memory_budget_bytes=3 * width * height * 3,
+                    )
+                    try:
+                        stream.wait_until_ready()
+                        for _ in range(3):
+                            frame = stream.next_frame()
+                            self.assertIsNotNone(frame)
+                            self.assertEqual(frame.rgb.shape, (height, width, 3))
+                            self.assertTrue(frame.rgb.flags.c_contiguous)
+                            self.assertGreater(int(frame.rgb.max()), 0)
+                        self.assertIsNone(stream.next_frame())
+                    finally:
+                        stream.close()
 
     def test_decode_worker_scales_calibration_frames_before_shared_memory(self):
         self._exercise_decode_worker((0, 0, 4, 4), "crop=4:4:0:0,scale=2:2")

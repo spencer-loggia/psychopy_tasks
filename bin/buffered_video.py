@@ -164,21 +164,29 @@ def _shared_slot_view(
     )
 
 
-def copy_ffpyplayer_rgb24(image: Any, target: np.ndarray) -> None:
-    """Copy one possibly padded ffpyplayer RGB24 image into a packed array."""
+def copy_ffpyplayer_rgb24(image: Any, target: np.ndarray, *, padded_to_even=False) -> None:
+    """Copy RGB24, removing row alignment and optional decoder edge padding.
+
+    ``padded_to_even`` matches the right/bottom padding in _build_video_filter;
+    it never permits undersized images or arbitrary size mismatches.
+    """
     if target.dtype != np.uint8 or target.ndim != 3 or target.shape[2] != 3:
         raise ValueError("target must be a contiguous HxWx3 uint8 array")
     if not target.flags.c_contiguous:
         raise ValueError("target RGB24 array must be contiguous")
     expected_size = (int(target.shape[1]), int(target.shape[0]))
+    decoded_size = (
+        tuple(value + value % 2 for value in expected_size)
+        if padded_to_even else expected_size
+    )
     if str(image.get_pixel_format()).lower() != "rgb24":
         raise RuntimeError(
             f"ffpyplayer returned {image.get_pixel_format()!r}, expected rgb24"
         )
-    if tuple(int(value) for value in image.get_size()) != expected_size:
+    if tuple(int(value) for value in image.get_size()) != decoded_size:
         raise RuntimeError(
             f"ffpyplayer returned frame size {image.get_size()}, "
-            f"expected {expected_size}"
+            f"expected {decoded_size}"
         )
 
     plane = image.to_memoryview(keep_align=True)[0]
@@ -187,21 +195,21 @@ def copy_ffpyplayer_rgb24(image: Any, target: np.ndarray) -> None:
     buffer_view = getattr(plane, "memview", plane)
     line_size = int(image.get_linesizes(keep_align=True)[0])
     row_bytes = expected_size[0] * RGB_CHANNELS
-    if line_size < row_bytes:
+    if line_size < decoded_size[0] * RGB_CHANNELS:
         raise RuntimeError(
-            f"ffpyplayer RGB24 stride {line_size} is shorter than {row_bytes}"
+            f"ffpyplayer RGB24 stride {line_size} is shorter than {decoded_size[0] * RGB_CHANNELS}"
         )
     source = np.frombuffer(buffer_view, dtype=np.uint8)
-    required_bytes = line_size * expected_size[1]
+    required_bytes = line_size * decoded_size[1]
     if source.size < required_bytes:
         raise RuntimeError(
             f"ffpyplayer RGB24 plane has {source.size} bytes, "
             f"expected at least {required_bytes}"
         )
-    source_rows = source[:required_bytes].reshape(expected_size[1], line_size)
+    source_rows = source[:required_bytes].reshape(decoded_size[1], line_size)
     np.copyto(
         target.reshape(expected_size[1], row_bytes),
-        source_rows[:, :row_bytes],
+        source_rows[:expected_size[1], :row_bytes],
         casting="no",
     )
 
@@ -247,6 +255,14 @@ def _build_video_filter(
         if out_w <= 0 or out_h <= 0:
             raise ValueError("video output dimensions must be positive")
         video_filter += f",scale={out_w}:{out_h}"
+        if out_w % 2 or out_h % 2:
+            # MediaPlayer appends an even-dimension crop after user filters.
+            # Preserve every requested pixel by padding RGB on the right/bottom
+            # before that crop. The shared-memory copy removes only this border.
+            # RGB must precede pad so chroma subsampling cannot round odd sizes.
+            video_filter += (
+                f",format=rgb24,pad={out_w + out_w % 2}:{out_h + out_h % 2}:0:0"
+            )
     return video_filter
 
 
@@ -380,7 +396,7 @@ def _decode_worker(
                         f"does not match expected {expected_pts:.6f}s"
                     )
 
-                copy_ffpyplayer_rgb24(image, slot[len(pts_values)])
+                copy_ffpyplayer_rgb24(image, slot[len(pts_values)], padded_to_even=True)
                 if not info_sent:
                     if not _queue_put_until_stopped(
                         ready_chunks,

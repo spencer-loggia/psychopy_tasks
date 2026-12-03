@@ -163,6 +163,16 @@ class CalibrationVideoTests(unittest.TestCase):
             "crop=4:4:2:0,scale=100:100",
         )
 
+    def test_odd_sizes_are_padded_after_exact_rgb_scaling_for_ffpyplayer(self):
+        for size, padded in (((175, 175), (176, 176)), ((175, 150), (176, 150)),
+                             ((150, 175), (150, 176))):
+            with self.subTest(size=size):
+                self.assertEqual(
+                    _build_video_filter((2, 0, 6, 4), size),
+                    f"crop=4:4:2:0,scale={size[0]}:{size[1]},"
+                    f"format=rgb24,pad={padded[0]}:{padded[1]}:0:0",
+                )
+
     def test_invalid_box_and_timing_rejected_before_start(self):
         for kwargs in (
             {"video_size": (0, 100)}, {"video_size": (100.5, 100)},

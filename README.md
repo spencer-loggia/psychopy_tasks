@@ -1345,7 +1345,7 @@ It then returns to its original color, normal size and steady display. Pressing 
 restarts the cue; the target position, calibration and fixation acceptance area stay unchanged.
 
 Press **V** to toggle attention videos (initially off). Video replaces the fixation cross in a
-**100×100 subject-screen-pixel box**, centered on the current fixation location. Clicking or using
+**150×150 subject-screen-pixel box**, centered on the current fixation location. Clicking or using
 the number pad moves the video with the target, including on rotated displays. The experimenter
 preview mirrors the video and retains the gaze marker. V off restores the cross; F animates the
 cross when it is visible. Video toggles do not change calibration or reset auto-reward fixation history.

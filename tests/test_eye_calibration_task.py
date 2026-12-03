@@ -1072,7 +1072,7 @@ class EyeCalibrationTaskTests(unittest.TestCase):
                     task.run_task(output_dir=tmp, fullscreen=False, video_files=["attention.mp4"])
                 self.assertEqual(videos.toggle.call_count, 2)
                 self.assertEqual(positions, [(0, 0), (-80, -150)])
-                self.assertEqual(make_stim.call_args.args[1], (100, 100))
+                self.assertEqual(make_stim.call_args.args[1], (150, 150))
                 self.assertEqual(make_stim.call_args.kwargs["rotation"], 90)
                 upload.assert_called_once()
                 self.assertEqual(task._draw_fixation_cross.call_count, 2)

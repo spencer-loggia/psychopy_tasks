@@ -37,7 +37,7 @@ class CalibrationVideoFrame:
 
 class CalibrationVideoClips:
     def __init__(
-        self, *, video_files=(), video_size=(100, 100), clip_duration_seconds=5.0,
+        self, *, video_files=(), video_size=(150, 150), clip_duration_seconds=5.0,
         frame_rate=30.0, seek_timeout_seconds=30.0,
         video_buffer_megabytes=DEFAULT_BUFFER_BYTES / (1024 * 1024),
         ffprobe_bin="ffprobe", seed=None, raspi=False,

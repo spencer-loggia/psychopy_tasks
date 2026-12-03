@@ -163,7 +163,7 @@ def run_task(
     pump_pin=0,
     pump_pulse_time_seconds=0.25,
     video_files=(),
-    video_size=(100, 100),
+    video_size=(150, 150),
     clip_duration_seconds=5.0,
     frame_rate=30.0,
     seek_timeout_seconds=30.0,
@@ -714,7 +714,7 @@ def main():
     uart_config = replace(settings.uart, **overrides)
     video_options = {}
     for name, default in (
-        ("video_files", ()), ("video_size", (100, 100)), ("clip_duration_seconds", 5.0),
+        ("video_files", ()), ("video_size", (150, 150)), ("clip_duration_seconds", 5.0),
         ("frame_rate", 30.0), ("seek_timeout_seconds", 30.0),
         ("video_buffer_megabytes", DEFAULT_BUFFER_BYTES / (1024 * 1024)),
         ("ffprobe", "ffprobe"), ("seed", None),

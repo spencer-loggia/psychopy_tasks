@@ -491,7 +491,7 @@ class EyeCalibrationControls:
         self.auto_reward_count = 0
         self.video_toggle_count = 0
         self.revision = 0
-        self.video_size = tuple(config.get("video_size", (100, 100)))
+        self.video_size = tuple(config.get("video_size", (150, 150)))
         self.video_preview_size = tuple(
             pixels * preview_pixels / subject_pixels
             for pixels, preview_pixels, subject_pixels in zip(

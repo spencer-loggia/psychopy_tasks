@@ -489,8 +489,8 @@ class EyeCalibrationPreviewTests(unittest.TestCase):
             controls.draw(payload)
             video_stim = controls.video_stim
             self.assertEqual(video_stim.pos, mouse.getPos.return_value)
-            self.assertAlmostEqual(video_stim.size[0], 100 * controls.box_size[0] / 1080)
-            self.assertAlmostEqual(video_stim.size[1], 100 * controls.box_size[1] / 1920)
+            self.assertAlmostEqual(video_stim.size[0], 150 * controls.box_size[0] / 1080)
+            self.assertAlmostEqual(video_stim.size[1], 150 * controls.box_size[1] / 1920)
             for part in controls.cross:
                 part.draw.assert_not_called()
             reader.read_latest.return_value = None

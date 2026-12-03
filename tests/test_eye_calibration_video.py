@@ -45,7 +45,7 @@ class CalibrationVideoTests(unittest.TestCase):
 
     def test_repeats_clips_and_owns_pixels_until_toggled_off(self):
         opened, closed = [], []
-        pixels = np.zeros((100, 100, 3), dtype=np.uint8)
+        pixels = np.zeros((150, 150, 3), dtype=np.uint8)
 
         class Decoder:
             def __init__(self, **kwargs):
@@ -75,7 +75,7 @@ class CalibrationVideoTests(unittest.TestCase):
         self.assertFalse(np.shares_memory(first.rgb, pixels))
         wait_for(lambda: len(closed) >= 2)
         self.assertGreaterEqual(len(opened), 3)
-        self.assertEqual(opened[0]["output_size"], (100, 100))
+        self.assertEqual(opened[0]["output_size"], (150, 150))
         self.assertEqual(opened[0]["crop_bounds"], (2, 0, 6, 4))
         self.assertEqual(opened[0]["frame_count"], 2)
         self.assertFalse(player.toggle())

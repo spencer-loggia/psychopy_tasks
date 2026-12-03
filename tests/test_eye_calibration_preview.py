@@ -47,7 +47,11 @@ class NativeLabel:
 
 
 class TextStim(Stimulus):
-    """Model the pinned TextStim setter's replacement of its native layout."""
+    """Model setters AND draw-time rebuilding in PsychoPy 2025.1.1.
+
+    WindowMixin.width assigns TextStim.size, which assigns height/font and
+    dirties _needSetText. Ignoring that side effect hid a per-draw label leak.
+    """
 
     def __init__(self, win, **kwargs):
         super().__init__(win, **kwargs)
@@ -55,6 +59,20 @@ class TextStim(Stimulus):
         self._needSetText = False
         self._pygletTextObj = NativeLabel(self.text)
         self.text_assignments = 0
+        self.draw = Mock(side_effect=self._draw)
+
+    @property
+    def width(self):
+        return self.__dict__.get("_width", 0)
+
+    @width.setter
+    def width(self, value):
+        self.__dict__["_width"] = value
+        self._needSetText = True
+
+    def _draw(self):
+        if self._needSetText:
+            self.text = None  # TextStim.draw calls setText() to rebuild.
 
     @property
     def text(self):
@@ -64,8 +82,10 @@ class TextStim(Stimulus):
     def text(self, value):
         if self.text != value:
             self.text_assignments += 1
-            self.__dict__["text"] = value
-            self._pygletTextObj = NativeLabel(value)
+            if value is not None:
+                self.__dict__["text"] = value
+            self._pygletTextObj = NativeLabel(self.text)
+            self.width = self._pygletTextObj.width
             self._needSetText = False
 
 
@@ -660,7 +680,7 @@ class EyeCalibrationPreviewTests(unittest.TestCase):
             for value in vars(owner).values():
                 for stim in value if isinstance(value, tuple) else (value,):
                     if isinstance(stim, Stimulus):
-                        stim.draw = lambda: None
+                        stim.draw = stim._draw if isinstance(stim, TextStim) else lambda: None
         text_stims = (
             controls.x_slider.text,
             controls.y_slider.text,
@@ -701,6 +721,9 @@ class EyeCalibrationPreviewTests(unittest.TestCase):
         self.assertEqual(stim.width, label.width)
         self.assertEqual(stim._fontHeightPix, label.height)
         self.assertTrue(stim._needUpdate)
+        stim.draw()
+        self.assertIs(stim._pygletTextObj, label)
+        self.assertFalse(stim._needSetText)
         stim._needUpdate = False
         set_preview_text(stim, "after")
         self.assertFalse(stim._needUpdate)

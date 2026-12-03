@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -76,6 +77,20 @@ from interface.x11_idle_guard import (
 )
 from video import record as record_video
 from video.recorder import RecordingError
+
+
+def _print_failed_task_output(path, returncode):
+    """Echo existing crash output to the shell without buffering a long run."""
+    if returncode in (0, USER_EXIT_CODE):
+        return
+    print(f"\nTask exited with status {returncode}. Full process output from {path}:",
+          file=sys.stderr, flush=True)
+    try:
+        with path.open("r", encoding="utf-8", errors="replace") as output:
+            shutil.copyfileobj(output, sys.stderr, length=64 * 1024)
+    except OSError as exc:
+        print(f"Could not read task output: {exc}", file=sys.stderr)
+    print(file=sys.stderr, flush=True)
 
 
 BUTTON_BG = "#f7f7f7"
@@ -1772,6 +1787,7 @@ class TouchInterfaceApp:
             except BaseException:
                 stop_task_process(process)
                 raise
+            _print_failed_task_output(process_log_path, returncode)
             protocol_path = block.output_dir / "sync_protocol.json"
             if protocol_path.exists() and not json.loads(protocol_path.read_text()).get("end_complete"):
                 raise RuntimeError(

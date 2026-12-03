@@ -34,6 +34,11 @@ def set_preview_text(stim, text: str) -> None:
         stim.__dict__["text"] = text
         stim.width = label.width
         stim._fontHeightPix = label.height
+        # In PsychoPy 2025.1.1, width -> size -> height -> font marks
+        # _needSetText=True. The native layout is already current: leaving
+        # that flag set makes draw() call setText(None), replacing/leaking
+        # this label on every update. Match _setTextShaders' final reset.
+        stim._needSetText = False
         stim._needUpdate = True
     else:
         stim.text = text

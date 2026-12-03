@@ -579,7 +579,9 @@ Experiment-managed task/subprocess policies:
   returns `130`. Other nonzero codes mean failure. The manager stops a loop for either a user stop or failure.
 - Each block saves task stdout/stderr (including worker errors and tracebacks) to `process.log`. Output goes
   directly to disk with Python buffering disabled, so long blocks cannot fill a launcher pipe or an in-memory
-  output buffer. Failure dialogs identify this file; active foraging prints the full exception traceback.
+  output buffer. Failure dialogs identify this file. After an unexpected task exit, the launcher also
+  prints the full saved output to its shell, including native errors, thread dumps and Python tracebacks.
+  Successful completion and normal user exits do not replay the log.
 - Tasks using `SessionLogBundle` automatically write directly into the manager-created block directory when the
   manager sets `NEURO_TASK_SESSION_DIR`; they must not add another session directory.
 - The manager sets `NEURO_EVENT_NAME_LIBRARY` so block event-code exports are resolved from the experiment's
@@ -1413,7 +1415,8 @@ also contains message and pump event logs.
 
 Calibration and task previews reuse their text layouts for changing readouts and disable automatic per-frame
 stimulus logging. This avoids the label-allocation leak documented in PsychoPy 2025.1.1's `TextStim` setter;
-the calibration gaze marker and controls still update at 20 Hz.
+the update helper also clears the rebuild flag set by the width setter, so the next draw retains that layout.
+The calibration gaze marker and controls still update at 20 Hz.
 If calibration fails after receiving a sample (including a preview-process crash), the main process turns
 the pump off and saves its applied settings to `calibration_recovery.json` before shutting down.
 This file is marked interrupted and is not automatically imported by the experiment manager. To resume from

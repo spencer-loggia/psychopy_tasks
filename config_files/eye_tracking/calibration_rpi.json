@@ -18,8 +18,8 @@
     "/mnt/data/stim_videos/preproc/monkey_kingdom.mp4"
   ],
   "video_size": [
-    175,
-    175
+    174,
+    174
   ],
   "clip_duration_seconds": 5.0,
   "frame_rate": 24,

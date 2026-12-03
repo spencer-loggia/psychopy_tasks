@@ -19,7 +19,7 @@
   "pump_pulse_time_seconds": 0.00,
   "reward_interval": 8.0,
 
-  "eye_tracking": {"enabled": true,
+  "eye_tracking": {"enabled": false,
                    "record_video": false},
   "sync_bar": {
     "sync_pin": 18,

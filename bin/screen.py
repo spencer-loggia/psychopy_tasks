@@ -1179,6 +1179,44 @@ def _x11_window_rect(win: Any) -> tuple[int, int, int, int]:
     return x, y, int(attributes.width), int(attributes.height)
 
 
+def _request_x11_fullscreen_monitor(win: Any, monitor_index: Optional[int]) -> bool:
+    """Tell the WM which original Xinerama monitor must contain this window.
+
+    Pyglet's screen selection sets the initial rectangle, but its managed X11
+    fullscreen request does not specify a monitor. The WM can consequently
+    choose the output that currently has focus during the launcher handoff.
+    Send the EWMH request after activation, using the index captured BEFORE
+    _bind_linux_pyglet_display reordered the screens for PsychoPy's screen=0.
+    This leaves placement to the WM; never move/resize the drawable ourselves.
+    """
+    handle = getattr(win, "winHandle", None)
+    display = getattr(handle, "_x_display", None)
+    window_id = getattr(handle, "_window", None)
+    x_screen = getattr(handle, "_x_screen_id", None)
+    if monitor_index is None or display is None or window_id is None or x_screen is None:
+        return False
+    import ctypes
+    from pyglet.libs.x11 import xlib
+
+    message = xlib.XEvent()
+    message.xclient.type = xlib.ClientMessage
+    message.xclient.display = ctypes.cast(display, ctypes.POINTER(xlib.Display))
+    message.xclient.window = window_id
+    message.xclient.message_type = xlib.XInternAtom(
+        display, b"_NET_WM_FULLSCREEN_MONITORS", False,
+    )
+    message.xclient.format = 32
+    # Top, bottom, left and right all designate this ONE physical output.
+    message.xclient.data.l[:] = [int(monitor_index)] * 4 + [1]  # source: application
+    sent = xlib.XSendEvent(
+        display, xlib.XRootWindow(display, x_screen), False,
+        xlib.SubstructureRedirectMask | xlib.SubstructureNotifyMask,
+        ctypes.byref(message),
+    )
+    xlib.XFlush(display)
+    return bool(sent)
+
+
 def verify_psychopy_window_screen(win: Any, screen_info: ScreenGeometry) -> str:
     """Confirm that a realized pyglet fullscreen window covers one output."""
     handle = getattr(win, "winHandle", None)
@@ -1211,7 +1249,7 @@ def _wait_for_psychopy_window_screen(
     win: Any,
     screen_info: ScreenGeometry,
     *,
-    timeout_s: float = 1.0,
+    timeout_s: float = 2.0,
 ) -> str:
     deadline = time.monotonic() + float(timeout_s)
     while True:
@@ -1234,10 +1272,10 @@ def _psychopy_window_kwargs(
 ) -> Dict[str, Any]:
     if fullscreen:
         kwargs: Dict[str, Any] = {"winType": "pyglet", "fullscr": True}
+        if screen_info.width > 0 and screen_info.height > 0:
+            kwargs["size"] = (int(screen_info.width), int(screen_info.height))
         if sys.platform.startswith("linux"):
             kwargs["screen"] = 0
-        elif screen_info.width > 0 and screen_info.height > 0:
-            kwargs["size"] = (int(screen_info.width), int(screen_info.height))
         return kwargs
 
     has_geometry = int(screen_info.width) > 0 and int(screen_info.height) > 0
@@ -1328,6 +1366,8 @@ def open_psychopy_window(
         if on_window_created is not None:
             on_window_created(win)
         activate_psychopy_window(win)
+        if native_x11_fullscreen and wm_managed:
+            _request_x11_fullscreen_monitor(win, pyglet_selection.get("monitor_index"))
     except Exception:
         try:
             win.close()

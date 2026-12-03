@@ -1,3 +1,4 @@
+import ctypes
 import os
 import queue
 import threading
@@ -19,6 +20,8 @@ from bin.screen import (
     _get_preview_command,
     _parse_xrandr_query,
     _parse_xrandr_primary_output,
+    _request_x11_fullscreen_monitor,
+    _wait_for_psychopy_window_screen,
     _wait_for_preview_startup,
     build_reward_hit_boxes,
     compute_aspect_cover_size,
@@ -1111,16 +1114,18 @@ class ScreenConfigTests(unittest.TestCase):
                 "bin.screen._wait_for_psychopy_window_screen",
                 return_value="HDMI-2 at (0, 0, 1600, 2560)",
             ) as wait_for_screen,
+            patch("bin.screen._request_x11_fullscreen_monitor") as request_monitor,
         ):
             opened = open_psychopy_window(
                 visual,
                 screen,
                 fullscreen=True,
+                size=(800, 600),
             )
 
         self.assertTrue(captured["fullscr"])
         self.assertEqual(captured["screen"], 0)
-        self.assertNotIn("size", captured)
+        self.assertEqual(captured["size"], (1600, 2560))
         self.assertNotIn("pos", captured)
         self.assertFalse(captured["checkTiming"])
         self.assertEqual(
@@ -1133,6 +1138,7 @@ class ScreenConfigTests(unittest.TestCase):
             wm_managed=True,
         )
         wait_for_screen.assert_called_once_with(win, screen)
+        request_monitor.assert_called_once_with(win, 1)
 
     def test_window_callback_precedes_activation_and_final_verification(self):
         events = []
@@ -1169,6 +1175,10 @@ class ScreenConfigTests(unittest.TestCase):
                 "bin.screen._wait_for_psychopy_window_screen",
                 side_effect=verify_window,
             ),
+            patch(
+                "bin.screen._request_x11_fullscreen_monitor",
+                side_effect=lambda *args: events.append("monitor"),
+            ),
         ):
             open_psychopy_window(
                 types.SimpleNamespace(Window=create_window),
@@ -1177,7 +1187,108 @@ class ScreenConfigTests(unittest.TestCase):
                 on_window_created=lambda created_win: events.append("callback"),
             )
 
-        self.assertEqual(events, ["construct", "callback", "activate", "verify"])
+        self.assertEqual(events, ["construct", "callback", "activate", "monitor", "verify"])
+
+    def test_fullscreen_monitor_request_uses_ewmh_client_message(self):
+        class Display(ctypes.Structure):
+            pass
+
+        class ClientData(ctypes.Union):
+            _fields_ = [("l", ctypes.c_long * 5)]
+
+        class ClientMessage(ctypes.Structure):
+            _fields_ = [
+                ("type", ctypes.c_int),
+                ("serial", ctypes.c_ulong),
+                ("send_event", ctypes.c_int),
+                ("display", ctypes.POINTER(Display)),
+                ("window", ctypes.c_ulong),
+                ("message_type", ctypes.c_ulong),
+                ("format", ctypes.c_int),
+                ("data", ClientData),
+            ]
+
+        class XEvent(ctypes.Union):
+            _fields_ = [("xclient", ClientMessage), ("pad", ctypes.c_long * 24)]
+
+        display = ctypes.pointer(Display())
+        handle = types.SimpleNamespace(_x_display=display, _window=42, _x_screen_id=0)
+        win = types.SimpleNamespace(winHandle=handle)
+        messages = []
+
+        def send_event(connection, root, propagate, mask, pointer):
+            message = ctypes.cast(pointer, ctypes.POINTER(XEvent)).contents.xclient
+            self.assertEqual(ctypes.addressof(message.display.contents), ctypes.addressof(display.contents))
+            messages.append((message.type, message.window, message.message_type,
+                             message.format, tuple(message.data.l)))
+            return 1
+
+        xlib = types.SimpleNamespace(
+            Display=Display,
+            XEvent=XEvent,
+            ClientMessage=33,
+            SubstructureRedirectMask=1 << 20,
+            SubstructureNotifyMask=1 << 19,
+            XInternAtom=Mock(return_value=123),
+            XRootWindow=Mock(return_value=7),
+            XSendEvent=Mock(side_effect=send_event),
+            XFlush=Mock(),
+        )
+        with patch.dict("sys.modules", {"pyglet.libs.x11": types.SimpleNamespace(xlib=xlib)}):
+            self.assertTrue(_request_x11_fullscreen_monitor(win, 1))
+
+        self.assertEqual(messages, [(33, 42, 123, 32, (1, 1, 1, 1, 1))])
+        xlib.XInternAtom.assert_called_once_with(display, b"_NET_WM_FULLSCREEN_MONITORS", False)
+        xlib.XRootWindow.assert_called_once_with(display, 0)
+        self.assertEqual(xlib.XSendEvent.call_args.args[:4], (display, 7, False, (1 << 20) | (1 << 19)))
+        xlib.XFlush.assert_called_once_with(display)
+
+    def test_unmanaged_preview_does_not_request_wm_placement(self):
+        screen = ScreenGeometry(index=1, x=2560, y=0, width=1920, height=1080, name="HDMI-1")
+        win = types.SimpleNamespace(winHandle=types.SimpleNamespace(), close=Mock())
+        with (
+            patch("bin.screen.sys.platform", "linux"),
+            patch("bin.screen._bind_linux_pyglet_display", return_value=nullcontext({"monitor_index": 1})),
+            patch("bin.screen._wait_for_psychopy_window_screen"),
+            patch("bin.screen._request_x11_fullscreen_monitor") as request_monitor,
+        ):
+            open_psychopy_window(types.SimpleNamespace(Window=lambda **kwargs: win),
+                                 screen, fullscreen=True, wm_managed=False)
+        request_monitor.assert_not_called()
+
+    def test_fullscreen_wait_allows_delayed_native_monitor_placement(self):
+        screen = ScreenGeometry(index=0, x=0, y=0, width=2560, height=1600, name="HDMI-2")
+        win = types.SimpleNamespace(winHandle=types.SimpleNamespace(
+            dispatch_events=Mock(),
+            get_location=lambda: (0, 0),
+            get_size=lambda: (2560, 1600),
+        ))
+        with (
+            patch("bin.screen.sys.platform", "linux"),
+            patch("bin.screen._x11_window_rect", side_effect=[(2560, 0, 1920, 1080), (0, 0, 2560, 1600)]),
+            patch("bin.screen.time.sleep"),
+            patch("bin.screen.time.monotonic", side_effect=[0.0, 1.2]),
+        ):
+            placement = _wait_for_psychopy_window_screen(win, screen)
+        self.assertEqual(placement, "HDMI-2 at (0, 0, 2560, 1600)")
+        win.winHandle.dispatch_events.assert_called_once_with()
+
+    def test_fullscreen_wrong_monitor_timeout_closes_window(self):
+        screen = ScreenGeometry(index=0, x=0, y=0, width=2560, height=1600, name="HDMI-2")
+        win = types.SimpleNamespace(winHandle=types.SimpleNamespace(
+            get_location=lambda: (2560, 0),
+            get_size=lambda: (1920, 1080),
+        ), close=Mock())
+        with (
+            patch("bin.screen.sys.platform", "linux"),
+            patch("bin.screen._bind_linux_pyglet_display", return_value=nullcontext({"monitor_index": 1})),
+            patch("bin.screen._request_x11_fullscreen_monitor"),
+            patch("bin.screen._x11_window_rect", return_value=(2560, 0, 1920, 1080)),
+            patch("bin.screen.time.monotonic", side_effect=[0.0, 2.0]),
+            self.assertRaisesRegex(RuntimeError, "not main output HDMI-2"),
+        ):
+            open_psychopy_window(types.SimpleNamespace(Window=lambda **kwargs: win), screen, fullscreen=True)
+        win.close.assert_called_once_with()
 
     def test_window_callback_failure_closes_unverified_window(self):
         screen = ScreenGeometry(

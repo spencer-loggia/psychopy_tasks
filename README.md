@@ -1180,9 +1180,11 @@ PsychoPy presentation windows default to true fullscreen. Main X11 windows use P
 window-manager-controlled fullscreen path without post-creation moves or resizing. On dual-screen launcher runs
 with main-input masking, the interface is withdrawn and the already-visible subject-screen curtain becomes a
 verified X11 focus anchor before launching a task or diagnostic. A child is not started unless that focus transfer
-completes, so the window manager cannot inherit the experimenter output as its active display. Pyglet preselection
-is best-effort during PsychoPy's Linux `screen=0` workaround; the realized native rectangle is the authoritative
-check. The experimenter preview synchronizes its separate drawable to its own output and uses the
+completes. After the launcher handoff and window activation, the shared factory also requests the target output
+through `_NET_WM_FULLSCREEN_MONITORS`, using its original Xinerama index before PsychoPy's Linux `screen=0`
+workaround. Fullscreen construction uses the target output's actual pixel dimensions. Pyglet preselection is
+best-effort; the realized native rectangle is the authoritative check, allowing up to two seconds for the window
+manager to finish placement. The experimenter preview synchronizes its separate drawable to its own output and uses the
 same native fullscreen creation with scoped override-redirect so it remains on its configured output without
 altering the subject window's presentation path. Every realized native rectangle is verified; tasks, diagnostics,
 and experimenter previews all reject incorrect placement before timing begins. A preview reports ready only after

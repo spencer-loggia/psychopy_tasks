@@ -63,7 +63,7 @@
   "placement_distribution": "uniform",
   "stroke_linejoin": "round",
   "stroke_linecap": "round",
-  "image_size": [150, 150],
+  "image_size": [350, 350],
   "display_margin": [200, 200, 600, 400], 
 
   "initiation_cue_center_position": [300, -480],

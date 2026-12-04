@@ -65,7 +65,7 @@
   "stroke_color": [0, 0, 0],
   "stroke_linejoin": "round",
   "stroke_linecap": "round",
-  "image_size": [170, 170],
+  "image_size": [250, 250],
   "display_margin": [200, 200, 600, 400], 
 
   "initiation_cue_center_position": [300, -480],

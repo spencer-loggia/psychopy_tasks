@@ -157,6 +157,30 @@ def buffered_cue_mouse(clock, window, mouse, press_times, *, delivery_delay_s=0)
     mouse.getPressed.side_effect = buttons
 
 
+def cue_mouse_with_stray_touch(clock, window, mouse, *, touch_s, return_s=None,
+                              position=(400, 0), buffered=True, quiet_s=.07):
+    """Hold the cue, briefly lose registration, then report one stray contact."""
+    reset_ns = [window.anchor_ns]
+    state = {"touch_ns": None, "position": (0, 0)}
+    mouse.clickReset.side_effect = lambda: reset_ns.__setitem__(0, clock.ns)
+    mouse.getPos.side_effect = lambda: state["position"]
+
+    def buttons(**kwargs):
+        elapsed_s = (clock.ns - window.anchor_ns) / 1e9
+        if elapsed_s >= touch_s and state["touch_ns"] is None:
+            state["position"] = position
+            state["touch_ns"] = window.anchor_ns + round(touch_s * 1e9) if buffered else clock.ns
+            press_time = (state["touch_ns"] - reset_ns[0]) / 1e9 if buffered else 0
+            return ((not buffered, False, False), (press_time, 0, 0))
+        on_cue = elapsed_s < touch_s - quiet_s or (return_s is not None and elapsed_s >= return_s)
+        if on_cue:
+            state["position"] = (0, 0)
+        return ((on_cue, False, False), (0, 0, 0))
+
+    mouse.getPressed.side_effect = buttons
+    return state
+
+
 class ActiveForagingFixationTests(unittest.TestCase):
     def present(self, *, accepted_after=0.2, sequential=True, memory=True,
                 isi=0.1, timeout=0.5, gated=True, abort_after=None,
@@ -166,7 +190,9 @@ class ActiveForagingFixationTests(unittest.TestCase):
                 on_choice_start=None, event_profile="active_foraging", hold_cue=False,
                 require_saccade_to_all_options=True, num_options=2, msg_logger=None,
                 hold_cue_to_init_time_s=0.0, setup_mouse=None, stop_after_s=None,
-                require_hold=None, rotation=0, choice_delay=None, on_poll=None):
+                require_hold=None, rotation=0, choice_delay=None, on_poll=None,
+                pre_options_cue_duration=0, pre_options_delay=0,
+                detect_pre_options_cue_touch=False):
         clock = FakeClock()
         module, psychopy = load_presenter(clock)
         window = Display(clock)
@@ -256,6 +282,11 @@ class ActiveForagingFixationTests(unittest.TestCase):
                 hold_before_choice=hold_cue if require_hold is None else require_hold,
                 hold_cue_to_init_time_s=hold_cue_to_init_time_s,
                 choice_delay=choice_delay,
+                pre_options_cue_image=(np.zeros((20, 20, 3), dtype=np.uint8)
+                                       if pre_options_cue_duration else None),
+                pre_options_cue_duration=pre_options_cue_duration,
+                pre_options_delay=pre_options_delay,
+                detect_pre_options_cue_touch=detect_pre_options_cue_touch,
             )
         events = (
             [call.kwargs for call in logger.method_calls if "event" in call.kwargs]
@@ -708,7 +739,7 @@ class ActiveForagingFixationTests(unittest.TestCase):
                     self.assertNotIn("initiation_cue_released", metadata)
 
     def test_isolated_or_stale_buffered_tap_cannot_satisfy_required_hold(self):
-        for delay in (0, .1):
+        for delay in (0, .15):
             for hold_s in (0, .1):
                 with self.subTest(delay=delay, hold_s=hold_s):
                     def setup(clock, window, mouse):
@@ -790,14 +821,14 @@ class ActiveForagingFixationTests(unittest.TestCase):
         self.assertNotIn("options_dot", [event["event"] for event in events])
         self.assertNotIn("choice_start", [event["event"] for event in events])
 
-    def test_choice_waits_when_evidence_is_older_than_50_ms_and_long_release_aborts(self):
+    def test_choice_waits_after_100_ms_but_allows_300_ms_dropout_and_rejects_longer_break(self):
         for profile in ("active_foraging", "match2cue"):
-            for release_length in (.1, .2, .3):
+            for release_length in (.15, .3, .4):
                 for memory in (False, True):
                     with self.subTest(profile=profile, release_length=release_length, memory=memory):
                         # Dot onset is 50 ms, choice would normally open at
                         # 150 ms (non-memory) or 250 ms (memory).
-                        missing_start = .18 if memory else .08
+                        missing_start = .14 if memory else .04
 
                         def setup(clock, window, mouse):
                             mouse.getPressed.side_effect = lambda **kw: (
@@ -811,7 +842,7 @@ class ActiveForagingFixationTests(unittest.TestCase):
                         )
                         self.assertEqual(result, (False, None))
                         choices = [event for event in events if event["event"] == "choice_start"]
-                        if release_length < .25:
+                        if release_length < .35:
                             self.assertEqual(len(choices), 1)
                             self.assertGreaterEqual((choices[0]["timestamp_perf_ns"] - window.anchor_ns) / 1e9,
                                                     missing_start + release_length)
@@ -825,10 +856,10 @@ class ActiveForagingFixationTests(unittest.TestCase):
             with self.subTest(outside=outside):
                 def setup(clock, window, mouse):
                     mouse.getPressed.side_effect = lambda **kw: (
-                        (outside or clock.ns - window.anchor_ns < 120_000_000, False, False), (0, 0, 0)
+                        (outside or clock.ns - window.anchor_ns < 80_000_000, False, False), (0, 0, 0)
                     )
                     mouse.getPos.side_effect = lambda: (
-                        (100, 100) if outside and clock.ns - window.anchor_ns >= 120_000_000 else (0, 0)
+                        (100, 100) if outside and clock.ns - window.anchor_ns >= 80_000_000 else (0, 0)
                     )
 
                 _, events, metadata, _, window, _ = self.present(
@@ -843,6 +874,107 @@ class ActiveForagingFixationTests(unittest.TestCase):
                     self.assertEqual(len(choices), 1)
                     self.assertEqual(choices[0]["timestamp_perf_ns"] - window.anchor_ns, 150_000_000)
                     self.assertNotIn("initiation_cue_released", metadata)
+
+    def test_distant_touch_boundary_is_350_pixels_beyond_cue_edges_for_all_rotations(self):
+        for rotation in (0, 90, 180, 270):
+            for x, violates in ((360, False), (361, True)):
+                with self.subTest(rotation=rotation, x=x):
+                    def setup(clock, window, mouse):
+                        mouse.getPressed.side_effect = lambda **kw: ((True, False, False), (0, 0, 0))
+                        mouse.getPos.return_value = ParticipantView(rotation).to_native((x, 0))
+
+                    result, events, metadata, _, _, _ = self.present(
+                        hold_cue=True, setup_mouse=setup, rotation=rotation, stop_after_s=.2,
+                    )
+                    self.assertEqual(result, (not violates, None))
+                    self.assertNotIn("cue_touch", [event["event"] for event in events])
+                    if violates:
+                        self.assertEqual(metadata["initiation_cue_release_reason"], "off_cue_touch")
+                        self.assertLess(metadata["gray_flip_perf_ns"] - metadata["initiation_cue_release_perf_ns"],
+                                        100_000_000)
+                    else:
+                        self.assertNotIn("initiation_cue_released", metadata)
+
+    def test_nearby_or_nearly_coincident_stray_contacts_do_not_trigger_safety_violation(self):
+        cases = (
+            (300, .22, .07, None),           # Nearby touch recovers normally.
+            (400, .16, .07, None),           # On-cue companion arrives 40 ms later.
+            (400, .22, .02, None),           # On-cue companion preceded the touch.
+            (400, .18, .07, "off_cue_touch"), # 60 ms is outside the coincidence window.
+            (300, None, .07, "contact_lost"), # Nearby contact is not a valid hold.
+        )
+        for buffered in (False, True):
+            for x, return_s, quiet_s, reason in cases:
+                with self.subTest(buffered=buffered, x=x, return_s=return_s, quiet_s=quiet_s):
+                    def setup(clock, window, mouse):
+                        cue_mouse_with_stray_touch(clock, window, mouse, touch_s=.12, return_s=return_s,
+                                                  position=(x, 0), buffered=buffered, quiet_s=quiet_s)
+
+                    result, events, metadata, _, _, _ = self.present(
+                        hold_cue=True, setup_mouse=setup, stop_after_s=2,
+                        sequential=False, memory=False, gated=False,
+                    )
+                    self.assertEqual(result, (False, None))
+                    self.assertEqual(metadata.get("initiation_cue_release_reason"), reason)
+                    self.assertEqual("choice_start" in [event["event"] for event in events], reason is None)
+
+    def test_unaccompanied_distant_touch_fails_during_every_pre_choice_phase(self):
+        phases = (
+            ("initiation", .12, {"hold_cue_to_init_time_s": .3}),
+            ("dot", .12, {}),
+            ("stimulus", .22, {}),
+            ("inter_stimulus", .32, {}),
+            ("choice_delay", .62, {"choice_delay": .2}),
+            ("match_cue", .12, {"event_profile": "match2cue", "pre_options_cue_duration": .2,
+                                 "pre_options_delay": .15, "detect_pre_options_cue_touch": True}),
+            ("match_delay", .32, {"event_profile": "match2cue", "pre_options_cue_duration": .2,
+                                   "pre_options_delay": .15}),
+        )
+        for buffered in (False, True):
+            for phase, touch_s, options in phases:
+                with self.subTest(phase=phase, buffered=buffered):
+                    captured = {}
+
+                    def setup(clock, window, mouse):
+                        captured["state"] = cue_mouse_with_stray_touch(
+                            clock, window, mouse, touch_s=touch_s, return_s=touch_s + .1, buffered=buffered,
+                        )
+
+                    result, events, metadata, _, _, _ = self.present(
+                        hold_cue=True, setup_mouse=setup, stop_after_s=2, gated=False, **options,
+                    )
+                    self.assertEqual(result, (False, None))
+                    self.assertEqual(metadata["initiation_cue_release_reason"], "off_cue_touch")
+                    self.assertEqual(metadata["initiation_cue_release_perf_ns"], captured["state"]["touch_ns"])
+                    self.assertNotIn("choice_start", [event["event"] for event in events])
+                    self.assertNotIn("option_touch", [event["event"] for event in events])
+                    self.assertLess(metadata["gray_flip_perf_ns"] - metadata["initiation_cue_release_perf_ns"],
+                                    100_000_000)
+
+    def test_buffered_distant_touch_across_choice_flip_uses_event_time_and_coincidence(self):
+        for touch_s, return_s, violates in ((.148, None, True), (.148, .175, False),
+                                            (.15, None, False), (.152, None, False)):
+            with self.subTest(touch_s=touch_s, return_s=return_s):
+                def setup(clock, window, mouse):
+                    cue_mouse_with_stray_touch(clock, window, mouse, touch_s=touch_s,
+                                              return_s=return_s, position=(500, 0))
+
+                result, events, metadata, _, window, _ = self.present(
+                    hold_cue=True, setup_mouse=setup, stop_after_s=2, num_options=4,
+                    sequential=False, memory=False, gated=False,
+                )
+                self.assertFalse(result[0])
+                choice = next(event for event in events if event["event"] == "choice_start")
+                self.assertEqual(choice["timestamp_perf_ns"] - window.anchor_ns, 150_000_000)
+                if touch_s >= .15:
+                    self.assertEqual(result[1]["chosen_index"], 4)
+                else:
+                    self.assertIsNone(result[1])
+                    self.assertNotIn("option_touch", [event["event"] for event in events])
+                self.assertEqual(metadata.get("initiation_cue_released", False), violates)
+                if violates:
+                    self.assertEqual(metadata["initiation_cue_release_perf_ns"] - window.anchor_ns, 148_000_000)
+                    self.assertEqual(metadata["initiation_cue_release_reason"], "off_cue_touch")
 
     def test_buffered_choice_touch_keeps_press_timestamp_in_event_and_attempt_log(self):
         messages = Mock()

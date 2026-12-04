@@ -945,7 +945,8 @@ For `active_foraging`:
 
 - Each block writes one `active_foraging_settings` JSON message with effective gate,
   hold, and presentation settings, including defaults. Its implementation section records
-  the 250 ms hold-break tolerance, 50 ms hold-confirmation window, 1.20 hold-region scale,
+  the 350 ms hold-break tolerance, 100 ms hold-confirmation window, 1.20 hold-region scale,
+  350-pixel off-cue safety margin and 50 ms coincidence window,
   2 ms input poll interval, 50 ms touch-target acquisition window, fixation acceptance/radius
   tolerances, and flip-submission lead fraction.
   Initial values and timestamped `live_setting` confirmations/applications remain in
@@ -1754,8 +1755,8 @@ Gaussian mask and darken when pressed; the dotted checker's center dot stays bla
 `hold_cue_to_init_time_s` is the cue-hold duration required to initiate a trial.
 `hold_before_choice=true` keeps the pressed cue visible and requires that hold through the pre-choice phases.
 A current touch anywhere inside the cue counts, including a finger already down when the cue
-appears or sliding into it. A buffered touch that began and ended between polls also counts
-when its validated event time is at most 50 ms old and its position is inside the cue.
+appears or sliding into it from nearby. A buffered touch that began and ended between polls also counts
+when its validated event time is at most 100 ms old and its position is inside the cue.
 Required hold time starts when contact is observed with the cue visible. Further contact
 evidence must span the requested duration; an isolated tap or a stationary cursor cannot
 complete a required hold. A touch released during the pressed-feedback flip needs renewed
@@ -1763,16 +1764,32 @@ contact before initiation can qualify, including when the requested duration is 
 
 Once acquired, the hold region is 1.20 times the cue width and height (10% of each dimension
 added at each edge). This tolerates small finger-position changes near the cue without
-enlarging the initial acquisition region or the option hit boxes. Missing or out-of-region
-contact can recover within 250 ms without restarting the hold. Pre-choice transitions require
-contact evidence from the last 50 ms and a position inside the hold region. Older evidence
+enlarging the initial acquisition region or the option hit boxes. Missing
+contact can recover within 350 ms without restarting the hold. Pre-choice transitions require
+contact evidence from the last 100 ms and a position inside the hold region. Older evidence
 pauses progression until renewed contact arrives; cursor position alone never refreshes it.
 Buffered contacts use their event times rather than their later poll times for freshness and
 hold timing. Recovery after the gap deadline cannot rescue an expired hold.
+
+During required initiation holds, a distant touch fails the trial if there is no on-cue
+contact within 50 ms before or after it. The safety region extends 350 pixels beyond
+each edge of the original cue rectangle; only touches outside that region trigger this
+rule. The short wait allows coincident contacts to arrive in neighboring polls.
+With `hold_before_choice=true`, this rule continues through all pre-choice phases.
+Both held contact and buffered taps count; an idle cursor alone does not.
+Nearby off-cue touches still use the normal hold-loss tolerance and never count toward
+a valid hold. The 350-pixel safety margin does not enlarge the hold region or choice targets.
+This rule also covers buffered touches timestamped before the choice-opening flip and
+detected after it. Touches at or after choice onset are handled as choices.
+
 A longer break aborts only the current trial and logs `initiation_cue_release` at the first
-missing-touch observation. These tolerances apply to the shared main-task presenter;
-touch-and-hold training retains its separate release behavior. Active-foraging block settings
-record `hold_max_break_s`, `hold_confirmation_window_s`, and `hold_hitbox_scale` for analysis.
+missing-touch observation. An off-cue touch uses the same event at the touch timestamp,
+with `reason=off_cue_touch` and the position in the message log. These tolerances apply to
+the shared main-task presenter; touch-and-hold training retains its separate release behavior.
+Active-foraging block settings
+record `hold_max_break_s`, `hold_confirmation_window_s`, `hold_hitbox_scale`,
+`hold_off_cue_touch_aborts`, `hold_off_cue_margin_px`, and
+`hold_off_cue_coincidence_window_s` for analysis.
 The thresholds bound software tolerance; their effect on false positives and false negatives
 still needs observation on the rig. In active foraging, the normal
 outcome interval without pump pulses precedes the full inter-trial interval. When a fixation cross is enabled, it is white

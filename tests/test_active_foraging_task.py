@@ -567,8 +567,11 @@ class ActiveForagingTaskTests(unittest.TestCase):
             self_initiation=True, hold_before_choice=placement_options.get("hold_before_choice", False),
             hold_cue_to_init_time_s=placement_options.get("hold_cue_to_init_time_s", 0.0),
         ))
-        self.assertEqual(block_settings["implementation"]["hold_max_break_s"], 0.250)
-        self.assertEqual(block_settings["implementation"]["hold_confirmation_window_s"], 0.050)
+        self.assertEqual(block_settings["implementation"]["hold_max_break_s"], 0.350)
+        self.assertEqual(block_settings["implementation"]["hold_confirmation_window_s"], 0.100)
+        self.assertTrue(block_settings["implementation"]["hold_off_cue_touch_aborts"])
+        self.assertEqual(block_settings["implementation"]["hold_off_cue_margin_px"], 350.0)
+        self.assertEqual(block_settings["implementation"]["hold_off_cue_coincidence_window_s"], .050)
         self.assertEqual(block_settings["implementation"]["hold_hitbox_scale"], 1.20)
         self.assertEqual(block_settings["implementation"]["input_poll_interval_s"], 0.002)
         self.assertEqual(block_settings["implementation"]["touch_acquire_window_s"], 0.050)

@@ -17,9 +17,13 @@ from typing import Any, Callable, Optional, Sequence
 # Shared AFC presenter constants, also recorded in each active-foraging block.
 AFC_INPUT_POLL_INTERVAL_S = 0.002
 AFC_TOUCH_ACQUIRE_WINDOW_S = 0.050
-AFC_HOLD_MAX_BREAK_S = 0.250
-AFC_HOLD_CONFIRMATION_WINDOW_S = 0.050
+# Missing contact gets a little grace. Distant, unaccompanied touches have
+# their own shorter check, independent of the hold's dropout tolerance.
+AFC_HOLD_MAX_BREAK_S = 0.350
+AFC_HOLD_CONFIRMATION_WINDOW_S = 0.100
 AFC_HOLD_HITBOX_SCALE = 1.20
+AFC_OFF_CUE_MARGIN_PX = 350.0
+AFC_OFF_CUE_COINCIDENCE_WINDOW_S = 0.050
 
 
 @dataclass(frozen=True)
@@ -63,6 +67,59 @@ class MousePressSample:
             age_ns = self.observed_perf_ns - self.timestamp_perf_ns
             if 0 <= age_ns <= round(max_age_s * 1_000_000_000):
                 return self.timestamp_perf_ns
+        return None
+
+
+class OffCueTouchGuard:
+    """Reject distant touches without on-cue contact within 50 ms either way.
+
+    Wait briefly for a companion contact that may arrive in the next poll.
+    Retain event times so buffered touches follow the same rule across flips.
+    The presenter supplies the cue geometry; cursor-only samples do not count.
+    """
+
+    def __init__(self) -> None:
+        self._window_ns = round(AFC_OFF_CUE_COINCIDENCE_WINDOW_S * 1_000_000_000)
+        self._last_on_cue_ns: Optional[int] = None
+        self._pending: Optional[MousePressSample] = None
+
+    @property
+    def pending(self) -> bool:
+        return self._pending is not None
+
+    @staticmethod
+    def touch_time_ns(sample: MousePressSample) -> int:
+        return sample.timestamp_perf_ns if sample.press_started else sample.observed_perf_ns
+
+    def update(
+        self, sample: MousePressSample, *, on_cue: bool, far_from_cue: bool,
+        before_perf_ns: Optional[int] = None,
+    ) -> Optional[MousePressSample]:
+        if on_cue:
+            contact_ns = None
+            if sample.down:
+                contact_ns = sample.observed_perf_ns
+            elif sample.press_started and sample.press_timestamp_valid:
+                contact_ns = sample.timestamp_perf_ns
+            if contact_ns is not None:
+                if self._last_on_cue_ns is None or contact_ns > self._last_on_cue_ns:
+                    self._last_on_cue_ns = contact_ns
+                if self._pending is not None and abs(
+                    contact_ns - self.touch_time_ns(self._pending)
+                ) <= self._window_ns:
+                    self._pending = None
+
+        touch_ns = self.touch_time_ns(sample)
+        if (sample.active and far_from_cue
+                and (before_perf_ns is None or touch_ns < before_perf_ns)
+                and (self._last_on_cue_ns is None
+                     or abs(touch_ns - self._last_on_cue_ns) > self._window_ns)
+                and self._pending is None):
+            self._pending = sample
+
+        if (self._pending is not None
+                and sample.observed_perf_ns > self.touch_time_ns(self._pending) + self._window_ns):
+            return self._pending
         return None
 
 

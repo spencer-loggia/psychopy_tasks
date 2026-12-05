@@ -145,7 +145,7 @@
     "initiation_cue_release": {
       "code": 203,
       "event_type": "interaction",
-      "description": "The required initiation-cue hold failed before choice. Timestamp is the first missing-touch detection before the release grace period, or a distant off-cue touch without a nearly coincident on-cue contact or timely return to the cue. The reason is recorded in messages; effective tolerances are recorded in block settings."
+      "description": "The required initiation-cue hold failed before choice. Timestamp is the first missing-touch detection before the release grace period. Effective hold tolerances are recorded in block settings."
     },
     "trial_start_signal_on": {
       "code": 300,

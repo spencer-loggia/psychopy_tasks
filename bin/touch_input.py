@@ -17,14 +17,10 @@ from typing import Any, Callable, Optional, Sequence
 # Shared AFC presenter constants, also recorded in each active-foraging block.
 AFC_INPUT_POLL_INTERVAL_S = 0.002
 AFC_TOUCH_ACQUIRE_WINDOW_S = 0.050
-# Missing contact gets a little grace. Distant, unaccompanied touches have
-# their own shorter check, independent of the hold's dropout tolerance.
-AFC_HOLD_MAX_BREAK_S = 0.350
+# Allow brief gaps in registered on-cue contact without restarting the hold.
+AFC_HOLD_MAX_BREAK_S = 0.200
 AFC_HOLD_CONFIRMATION_WINDOW_S = 0.100
-AFC_HOLD_HITBOX_SCALE = 1.20
-AFC_OFF_CUE_MARGIN_PX = 600.0
-AFC_OFF_CUE_COINCIDENCE_WINDOW_S = 0.050
-AFC_OFF_CUE_RECOVERY_WINDOW_S = 0.250
+AFC_HOLD_HITBOX_SCALE = 1.50
 
 
 @dataclass(frozen=True)
@@ -68,79 +64,6 @@ class MousePressSample:
             age_ns = self.observed_perf_ns - self.timestamp_perf_ns
             if 0 <= age_ns <= round(max_age_s * 1_000_000_000):
                 return self.timestamp_perf_ns
-        return None
-
-
-class OffCueTouchGuard:
-    """Allow distant touches with a companion or recovery on the cue.
-
-    On-cue contact excuses a distant touch up to 50 ms later (coincidence) or
-    250 ms earlier (recovery). Merge these windows, keeping at most eight; a
-    steady hold only updates one interval. The presenter supplies the geometry.
-    """
-
-    def __init__(self) -> None:
-        self._coincidence_ns = round(AFC_OFF_CUE_COINCIDENCE_WINDOW_S * 1_000_000_000)
-        self._recovery_ns = round(AFC_OFF_CUE_RECOVERY_WINDOW_S * 1_000_000_000)
-        self._on_cue_windows: list[tuple[int, int]] = []
-        self._history_floor_ns: Optional[int] = None
-        self._pending: Optional[MousePressSample] = None
-
-    @property
-    def pending(self) -> bool:
-        return self._pending is not None
-
-    @staticmethod
-    def touch_time_ns(sample: MousePressSample) -> int:
-        return sample.timestamp_perf_ns if sample.press_started else sample.observed_perf_ns
-
-    def _record_on_cue(self, contact_ns: int) -> None:
-        start, end = contact_ns - self._recovery_ns, contact_ns + self._coincidence_ns
-        if self._on_cue_windows and self._on_cue_windows[-1][0] <= start <= self._on_cue_windows[-1][1]:
-            previous_start, previous_end = self._on_cue_windows[-1]
-            self._on_cue_windows[-1] = (previous_start, max(previous_end, end))
-            return
-        # Only a separated contact or a backdated buffered event takes this
-        # path. Sorting/merging is bounded to nine intervals, independent of
-        # polling rate or trial length.
-        merged = []
-        for start, end in sorted([*self._on_cue_windows, (start, end)]):
-            if merged and start <= merged[-1][1]:
-                merged[-1] = (merged[-1][0], max(merged[-1][1], end))
-            else:
-                merged.append((start, end))
-        if len(merged) > 8:
-            self._history_floor_ns = max(self._history_floor_ns or merged[-9][1], merged[-9][1])
-        self._on_cue_windows = merged[-8:]
-
-    def _has_on_cue_contact(self, touch_ns: int) -> bool:
-        # Do not infer an automatic violation from evidence older than the
-        # retained history. Such input still cannot qualify the normal hold.
-        return ((self._history_floor_ns is not None and touch_ns <= self._history_floor_ns)
-                or any(start <= touch_ns <= end for start, end in reversed(self._on_cue_windows)))
-
-    def update(
-        self, sample: MousePressSample, *, on_cue: bool, far_from_cue: bool,
-        before_perf_ns: Optional[int] = None,
-    ) -> Optional[MousePressSample]:
-        if on_cue:
-            if sample.press_started and sample.press_timestamp_valid:
-                self._record_on_cue(sample.timestamp_perf_ns)
-            if sample.down:
-                self._record_on_cue(sample.observed_perf_ns)
-            if self._pending is not None and self._has_on_cue_contact(self.touch_time_ns(self._pending)):
-                self._pending = None
-
-        touch_ns = self.touch_time_ns(sample)
-        if (sample.active and far_from_cue
-                and (before_perf_ns is None or touch_ns < before_perf_ns)
-                and not self._has_on_cue_contact(touch_ns)
-                and self._pending is None):
-            self._pending = sample
-
-        if (self._pending is not None
-                and sample.observed_perf_ns > self._pending.observed_perf_ns + self._recovery_ns):
-            return self._pending
         return None
 
 

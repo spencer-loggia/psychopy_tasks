@@ -66,7 +66,7 @@
   "image_size": [350, 350],
   "display_margin": [200, 200, 600, 400], 
 
-  "initiation_cue_center_position": [300, -480],
+  "initiation_cue_center_position": [400, -700],
   "initiation_cue_style": "dotted_checker",
 
   "self_initiation": true,

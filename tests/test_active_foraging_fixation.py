@@ -3,6 +3,7 @@
 import ast
 import csv
 import importlib.util
+import itertools
 import json
 import math
 from pathlib import Path
@@ -975,6 +976,128 @@ class ActiveForagingFixationTests(unittest.TestCase):
                 if violates:
                     self.assertEqual(metadata["initiation_cue_release_perf_ns"] - window.anchor_ns, 148_000_000)
                     self.assertEqual(metadata["initiation_cue_release_reason"], "off_cue_touch")
+
+    def test_recontact_before_gap_deadline_survives_a_late_input_poll(self):
+        for press_s, timestamp_valid, valid_hold in ((.1, True, True), (.5, True, False), (.1, False, False)):
+            with self.subTest(press_s=press_s, timestamp_valid=timestamp_valid):
+                def setup(clock, window, mouse):
+                    reset_ns = [window.anchor_ns]
+                    stalled = []
+                    mouse.clickReset.side_effect = lambda: reset_ns.__setitem__(0, clock.ns)
+
+                    def buttons(**kwargs):
+                        elapsed_s = (clock.ns - window.anchor_ns) / 1e9
+                        if elapsed_s >= .08 and not stalled:
+                            stalled.append(True)
+                            clock.ns += 500_000_000
+                            press_ns = window.anchor_ns + round(press_s * 1e9)
+                            press_time = (press_ns - reset_ns[0]) / 1e9 if timestamp_valid else 0
+                            return ((True, False, False), (press_time, 0, 0))
+                        return ((elapsed_s < .04 or bool(stalled), False, False), (0, 0, 0))
+
+                    mouse.getPressed.side_effect = buttons
+
+                result, events, metadata, _, _, _ = self.present(
+                    hold_cue=True, setup_mouse=setup, stop_after_s=2,
+                    sequential=False, memory=False, gated=False,
+                )
+                self.assertEqual(result, (False, None))
+                self.assertEqual("choice_start" in [event["event"] for event in events], valid_hold)
+                self.assertEqual(metadata.get("initiation_cue_released", False), not valid_hold)
+
+    def test_delayed_coincident_touch_at_choice_flip_does_not_fail_a_normal_hold(self):
+        def setup(clock, window, mouse):
+            reset_ns = [window.anchor_ns]
+            sent = []
+            position = [(0, 0)]
+            mouse.clickReset.side_effect = lambda: reset_ns.__setitem__(0, clock.ns)
+            mouse.getPos.side_effect = lambda: position[0]
+
+            def buttons(**kwargs):
+                if clock.ns - window.anchor_ns >= 150_000_000 and not sent:
+                    sent.append(True)
+                    position[0] = (500, 0)
+                    press_ns = window.anchor_ns + 80_000_000
+                    return ((False, False, False), ((press_ns - reset_ns[0]) / 1e9, 0, 0))
+                position[0] = (0, 0)
+                return ((True, False, False), (0, 0, 0))
+
+            mouse.getPressed.side_effect = buttons
+
+        result, events, metadata, _, window, _ = self.present(
+            hold_cue=True, setup_mouse=setup, stop_after_s=2, num_options=4,
+            sequential=False, memory=False, gated=False,
+        )
+        self.assertEqual(result, (False, None))
+        choice = next(event for event in events if event["event"] == "choice_start")
+        self.assertEqual(choice["timestamp_perf_ns"] - window.anchor_ns, 150_000_000)
+        self.assertNotIn("initiation_cue_released", metadata)
+        self.assertNotIn("option_touch", [event["event"] for event in events])
+
+    def test_valid_hold_jitter_preserves_flip_and_event_timing_in_all_modes(self):
+        combinations = itertools.product((False, True), (False, True), (False, True),
+                                         (0, 90, 180, 270), ("active_foraging", "match2cue"))
+        for sequential, memory, gated, rotation, profile in combinations:
+            with self.subTest(sequential=sequential, memory=memory, gated=gated,
+                              rotation=rotation, profile=profile):
+                schedules = []
+                for jitter in (False, True):
+                    choice_times = []
+
+                    def setup(clock, window, mouse):
+                        def buttons(**kwargs):
+                            elapsed_s = (clock.ns - window.anchor_ns) / 1e9
+                            missing = jitter and .04 <= elapsed_s % .1 < .048
+                            return ((not missing and not choice_times, False, False), (0, 0, 0))
+
+                        mouse.getPressed.side_effect = buttons
+                        mouse.getPos.side_effect = lambda: ParticipantView(rotation).to_native(
+                            (11, 0) if jitter and clock.ns - window.anchor_ns >= 40_000_000 else (0, 0)
+                        )
+
+                    result, events, metadata, _, window, _ = self.present(
+                        hold_cue=True, setup_mouse=setup, stop_after_s=3, hold_cue_to_init_time_s=.1,
+                        sequential=sequential, memory=memory, gated=gated, rotation=rotation,
+                        event_profile=profile, accepted_after=.02,
+                        pre_options_cue_duration=.05 if profile == "match2cue" else 0,
+                        pre_options_delay=.05 if profile == "match2cue" else 0,
+                        detect_pre_options_cue_touch=profile == "match2cue",
+                        choice_delay=.05 if sequential or memory else None,
+                        on_choice_start=lambda: choice_times.append(time.perf_counter_ns()),
+                    )
+                    self.assertEqual(result, (False, None))
+                    self.assertNotIn("initiation_cue_released", metadata)
+                    self.assertEqual(len(choice_times), 1)
+                    event_times = [(event["event"], event["timestamp_perf_ns"]) for event in events
+                                   if event["event"] in {"cue_touch", "choice_start"}]
+                    schedules.append((window.flips, event_times, choice_times))
+                self.assertEqual(schedules[0], schedules[1])
+
+    def test_one_match_cue_contact_updates_hold_and_touch_detection(self):
+        def setup(clock, window, mouse):
+            reset_ns = [window.anchor_ns]
+            companion = []
+            mouse.clickReset.side_effect = lambda: reset_ns.__setitem__(0, clock.ns)
+
+            def buttons(**kwargs):
+                elapsed_s = (clock.ns - window.anchor_ns) / 1e9
+                if elapsed_s >= .09 and not companion:
+                    companion.append(clock.ns)
+                    press_ns = window.anchor_ns + 90_000_000
+                    return ((False, False, False), ((press_ns - reset_ns[0]) / 1e9, 0, 0))
+                return ((elapsed_s < .06 or elapsed_s >= .43, False, False), (0, 0, 0))
+
+            mouse.getPressed.side_effect = buttons
+
+        result, events, metadata, _, _, _ = self.present(
+            hold_cue=True, setup_mouse=setup, stop_after_s=2, event_profile="match2cue",
+            pre_options_cue_duration=.5, detect_pre_options_cue_touch=True,
+            sequential=False, memory=False, gated=False,
+        )
+        self.assertEqual(result, (False, None))
+        self.assertIn("match_cue_touch", [event["event"] for event in events])
+        self.assertIn("choice_start", [event["event"] for event in events])
+        self.assertNotIn("initiation_cue_released", metadata)
 
     def test_buffered_choice_touch_keeps_press_timestamp_in_event_and_attempt_log(self):
         messages = Mock()

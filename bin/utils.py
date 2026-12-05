@@ -2185,6 +2185,7 @@ def present_trial_with_persistent_dots(
         confirmation_window_s=AFC_HOLD_CONFIRMATION_WINDOW_S,
     )
     off_cue_guard = OffCueTouchGuard()
+    initiation_started = False
     initiation_can_progress = False
     held_initiation_cue_visible = False
     enforce_initiation_hold = hold_before_choice
@@ -2218,7 +2219,13 @@ def present_trial_with_persistent_dots(
             and abs(float(position[1]) - float(cue_y)) <= float(cue_height) * scale / 2.0 + margin_px
         )
 
-    def _update_cue_hold(touch_sample):
+    def _check_cue_hold(touch_sample):
+        """Credit each sample to both safety and hold tracking exactly once."""
+        nonlocal initiation_can_progress
+        if _reject_off_cue_touch(touch_sample, holding=initiation_started):
+            return None
+        if not initiation_started:
+            return None
         near_cue = _cue_contains(touch_sample.position, holding=True)
         contact_ns = (
             touch_sample.contact_time_ns(max_age_s=AFC_HOLD_CONFIRMATION_WINDOW_S)
@@ -2228,9 +2235,15 @@ def present_trial_with_persistent_dots(
             contact_ns is not None, touch_sample.observed_perf_s,
             timestamp_perf_ns=touch_sample.observed_perf_ns,
             contact_perf_ns=contact_ns if not touch_sample.down else None,
+            press_perf_ns=(touch_sample.timestamp_perf_ns
+                           if touch_sample.down and touch_sample.press_started
+                           and touch_sample.press_timestamp_valid else None),
         )
         # The distant-touch safety margin does not enlarge the valid hold area.
-        return hold_sample, near_cue and hold_sample.qualified
+        initiation_can_progress = near_cue and hold_sample.qualified and not off_cue_guard.pending
+        if hold_sample.released and hold_before_choice:
+            _log_initiation_cue_release(hold_sample.missing_since_perf_ns)
+        return hold_sample
 
     def _draw_pre_choice_overlay() -> None:
         if held_initiation_cue_visible and pressed_onset_cue is not None:
@@ -2511,20 +2524,7 @@ def present_trial_with_persistent_dots(
             )
         return False, None
 
-    def _poll_held_initiation_cue() -> bool:
-        nonlocal initiation_can_progress
-        if not enforce_initiation_hold or initiation_cue_released:
-            return initiation_cue_released
-        touch_sample = mouse_presses.poll()
-        if _reject_off_cue_touch(touch_sample):
-            return True
-        hold_sample, initiation_can_progress = _update_cue_hold(touch_sample)
-        if hold_sample.released:
-            _log_initiation_cue_release(hold_sample.missing_since_perf_ns)
-            return True
-        return False
-
-    def _poll_pre_choice_input(reason: str) -> bool:
+    def _poll_pre_choice_input(reason: str, *, on_touch=None) -> bool:
         # Preserve holds across registration gaps, but use a much shorter
         # evidence window to reveal stimuli or open choice. Longer gaps wait
         # for renewed contact and expire without reviving an abandoned hold.
@@ -2534,9 +2534,19 @@ def present_trial_with_persistent_dots(
             if _event.getKeys(["escape"]):
                 _log_message(msg_logger, "WARN", f"escape_pressed trial_num={trial_num} reason={reason}")
                 return True
-            if _poll_held_initiation_cue() or _should_abort(reason):
+            if initiation_cue_released:
                 return True
-            if not enforce_initiation_hold or (initiation_can_progress and not off_cue_guard.pending):
+            if enforce_initiation_hold or on_touch is not None:
+                touch_sample = mouse_presses.poll()
+                if enforce_initiation_hold:
+                    _check_cue_hold(touch_sample)
+                if initiation_cue_released:
+                    return True
+                if on_touch is not None:
+                    on_touch(touch_sample)
+            if _should_abort(reason):
+                return True
+            if not enforce_initiation_hold or initiation_can_progress:
                 return False
             service_sync_bar(win)
             _core.wait(AFC_INPUT_POLL_INTERVAL_S)
@@ -2586,7 +2596,6 @@ def present_trial_with_persistent_dots(
             timestamp_perf_ns=oc_timing.actual_perf_ns,
             requested_timestamp_perf_ns=oc_timing.requested_perf_ns,
         )
-        initiation_started = False
         initiation_target_perf = None
         initiation_requires_contact = hold_before_choice or hold_cue_to_init_time_s > 0
         while True:
@@ -2600,9 +2609,8 @@ def present_trial_with_persistent_dots(
 
             touch_sample = mouse_presses.poll()
             click_pos = touch_sample.position
-            if initiation_requires_contact and _reject_off_cue_touch(
-                touch_sample, holding=initiation_started,
-            ):
+            hold_sample = _check_cue_hold(touch_sample) if initiation_requires_contact else None
+            if initiation_cue_released:
                 return _finish_incomplete_trial()
             if (
                 not initiation_started
@@ -2650,22 +2658,16 @@ def present_trial_with_persistent_dots(
                     pass
                 if initiation_requires_contact:
                     # The pressed-feedback flip may have dispatched a release.
-                    touch_sample = mouse_presses.poll()
-                    if _reject_off_cue_touch(touch_sample):
+                    hold_sample = _check_cue_hold(mouse_presses.poll())
+                    if initiation_cue_released:
                         return _finish_incomplete_trial()
 
             if initiation_started:
-                hold_sample, initiation_can_progress = _update_cue_hold(touch_sample)
-                if (initiation_can_progress and not off_cue_guard.pending) or not initiation_requires_contact:
+                if initiation_can_progress or not initiation_requires_contact:
                     held_initiation_cue_visible = hold_before_choice
                     _show_preview([])
                     break
                 if hold_sample.released:
-                    if hold_before_choice:
-                        _log_initiation_cue_release(
-                            hold_sample.missing_since_perf_ns
-                        )
-                        return _finish_incomplete_trial()
                     if trial_meta is not None:
                         trial_meta.pop("initiation_task_time_ns", None)
                     initiation_started = False
@@ -2738,15 +2740,12 @@ def present_trial_with_persistent_dots(
                 ori=rotation_degrees,
             ))
 
-        def _poll_pre_options_cue_touch() -> bool:
+        def _record_pre_options_cue_touch(touch_sample) -> None:
             nonlocal pre_options_cue_touched
             if not detect_pre_options_cue_touch or pre_options_cue_touched:
-                return False
-            touch_sample = mouse_presses.poll()
-            if enforce_initiation_hold and _reject_off_cue_touch(touch_sample):
-                return True
+                return
             if not touch_sample.press_started:
-                return False
+                return
             click_pos = touch_sample.position
             try:
                 cue_contains_touch = bool(cue_touch_target.contains(click_pos))
@@ -2769,7 +2768,7 @@ def present_trial_with_persistent_dots(
                 ),
             )
             if not cue_contains_touch:
-                return False
+                return
             touch_perf = touch_sample.timestamp_perf_s
             pre_options_cue_touched = True
             logger.log_interaction(
@@ -2780,7 +2779,6 @@ def present_trial_with_persistent_dots(
             if trial_meta is not None:
                 trial_meta["match_cue_touched"] = True
                 trial_meta["match_cue_touch_perf_s"] = touch_perf
-            return False
 
         bg_rect.draw()
         cue_stim.draw()
@@ -2799,9 +2797,10 @@ def present_trial_with_persistent_dots(
         )
 
         def _poll_pre_options_cue_phase() -> bool:
-            if _poll_pre_choice_input("experimenter_exit_during_match_cue"):
-                return True
-            return _poll_pre_options_cue_touch()
+            return _poll_pre_choice_input(
+                "experimenter_exit_during_match_cue",
+                on_touch=_record_pre_options_cue_touch if detect_pre_options_cue_touch else None,
+            )
 
         cue_offset_target = transition_scheduler.target_after(
             cue_perf,
@@ -2840,7 +2839,7 @@ def present_trial_with_persistent_dots(
                     ),
                 )
                 # Include a short tap that began during the final cue frame.
-                if _poll_pre_options_cue_touch():
+                if _poll_pre_options_cue_phase():
                     return _interrupted_result()
             if delay_frames > 0:
                 logger.log_frame_flip(

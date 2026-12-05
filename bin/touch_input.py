@@ -73,14 +73,15 @@ class MousePressSample:
 class OffCueTouchGuard:
     """Reject distant touches without on-cue contact within 50 ms either way.
 
-    Wait briefly for a companion contact that may arrive in the next poll.
-    Retain event times so buffered touches follow the same rule across flips.
-    The presenter supplies the cue geometry; cursor-only samples do not count.
+    Allow one observation window for queued companion contacts to arrive.
+    Merge their +/-50 ms windows, keeping at most eight disjoint windows; a
+    steady hold only updates one interval. The presenter supplies the geometry.
     """
 
     def __init__(self) -> None:
         self._window_ns = round(AFC_OFF_CUE_COINCIDENCE_WINDOW_S * 1_000_000_000)
-        self._last_on_cue_ns: Optional[int] = None
+        self._on_cue_windows: list[tuple[int, int]] = []
+        self._history_floor_ns: Optional[int] = None
         self._pending: Optional[MousePressSample] = None
 
     @property
@@ -91,34 +92,52 @@ class OffCueTouchGuard:
     def touch_time_ns(sample: MousePressSample) -> int:
         return sample.timestamp_perf_ns if sample.press_started else sample.observed_perf_ns
 
+    def _record_on_cue(self, contact_ns: int) -> None:
+        start, end = contact_ns - self._window_ns, contact_ns + self._window_ns
+        if self._on_cue_windows and self._on_cue_windows[-1][0] <= start <= self._on_cue_windows[-1][1]:
+            previous_start, previous_end = self._on_cue_windows[-1]
+            self._on_cue_windows[-1] = (previous_start, max(previous_end, end))
+            return
+        # Only a separated contact or a backdated buffered event takes this
+        # path. Sorting/merging is bounded to nine intervals, independent of
+        # polling rate or trial length.
+        merged = []
+        for start, end in sorted([*self._on_cue_windows, (start, end)]):
+            if merged and start <= merged[-1][1]:
+                merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+            else:
+                merged.append((start, end))
+        if len(merged) > 8:
+            self._history_floor_ns = max(self._history_floor_ns or merged[-9][1], merged[-9][1])
+        self._on_cue_windows = merged[-8:]
+
+    def _has_companion(self, touch_ns: int) -> bool:
+        # Do not infer an automatic violation from evidence older than the
+        # retained history. Such input still cannot qualify the normal hold.
+        return ((self._history_floor_ns is not None and touch_ns <= self._history_floor_ns)
+                or any(start <= touch_ns <= end for start, end in reversed(self._on_cue_windows)))
+
     def update(
         self, sample: MousePressSample, *, on_cue: bool, far_from_cue: bool,
         before_perf_ns: Optional[int] = None,
     ) -> Optional[MousePressSample]:
         if on_cue:
-            contact_ns = None
+            if sample.press_started and sample.press_timestamp_valid:
+                self._record_on_cue(sample.timestamp_perf_ns)
             if sample.down:
-                contact_ns = sample.observed_perf_ns
-            elif sample.press_started and sample.press_timestamp_valid:
-                contact_ns = sample.timestamp_perf_ns
-            if contact_ns is not None:
-                if self._last_on_cue_ns is None or contact_ns > self._last_on_cue_ns:
-                    self._last_on_cue_ns = contact_ns
-                if self._pending is not None and abs(
-                    contact_ns - self.touch_time_ns(self._pending)
-                ) <= self._window_ns:
-                    self._pending = None
+                self._record_on_cue(sample.observed_perf_ns)
+            if self._pending is not None and self._has_companion(self.touch_time_ns(self._pending)):
+                self._pending = None
 
         touch_ns = self.touch_time_ns(sample)
         if (sample.active and far_from_cue
                 and (before_perf_ns is None or touch_ns < before_perf_ns)
-                and (self._last_on_cue_ns is None
-                     or abs(touch_ns - self._last_on_cue_ns) > self._window_ns)
+                and not self._has_companion(touch_ns)
                 and self._pending is None):
             self._pending = sample
 
         if (self._pending is not None
-                and sample.observed_perf_ns > self.touch_time_ns(self._pending) + self._window_ns):
+                and sample.observed_perf_ns > self._pending.observed_perf_ns + self._window_ns):
             return self._pending
         return None
 
@@ -138,7 +157,9 @@ class TouchHoldTracker:
 
     ``touch_registered`` means current pressure or a validated buffered touch
     within the required target. Supply ``contact_perf_ns`` only for a buffered
-    touch that has already ended. Tolerated gaps remain part of the hold.
+    touch that has already ended. ``press_perf_ns`` can establish when a
+    currently-held touch returned if polling was delayed. Tolerated gaps remain
+    part of the hold.
     Qualification requires contact evidence spanning the requested duration.
     By default it also requires current contact. A nonzero confirmation window
     allows recent evidence at transitions, without letting a lone tap earn
@@ -195,12 +216,16 @@ class TouchHoldTracker:
         *,
         timestamp_perf_ns: Optional[int] = None,
         contact_perf_ns: Optional[int] = None,
+        press_perf_ns: Optional[int] = None,
     ) -> TouchHoldSample:
         now = self._resolve_time(timestamp_s)
         self.touch_registered = bool(touch_registered)
         contact_s = now if contact_perf_ns is None else contact_perf_ns / 1_000_000_000
         if self.touch_registered and (not math.isfinite(contact_s) or contact_s > now):
             raise ValueError("contact time must be finite and no later than its observation")
+        press_s = None if press_perf_ns is None else press_perf_ns / 1_000_000_000
+        if press_s is not None and (not math.isfinite(press_s) or press_s > now):
+            raise ValueError("press time must be finite and no later than its observation")
         if self._started_s is None:
             if not self.touch_registered:
                 return self._sample(now)
@@ -214,6 +239,9 @@ class TouchHoldTracker:
             # A late returning touch cannot erase a break that already exceeded
             # tolerance while the display or event loop was busy.
             evidence_s = contact_s if self.touch_registered else now
+            if (self.touch_registered and contact_perf_ns is None and press_s is not None
+                    and press_s > latest_contact_s):
+                evidence_s = press_s
             if self._break_deadline_s is not None and evidence_s > self._break_deadline_s + 1e-9:
                 self._released = True
             elif self.touch_registered:

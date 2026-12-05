@@ -1769,12 +1769,20 @@ contact can recover within 350 ms without restarting the hold. Pre-choice transi
 contact evidence from the last 100 ms and a position inside the hold region. Older evidence
 pauses progression until renewed contact arrives; cursor position alone never refreshes it.
 Buffered contacts use their event times rather than their later poll times for freshness and
-hold timing. Recovery after the gap deadline cannot rescue an expired hold.
+hold timing. For a touch that is still down, a validated press timestamp can establish
+that it returned before the gap deadline even if the poll was delayed; current pressure
+still provides the latest contact evidence. A late press or an already-expired hold cannot
+be rescued. Initiation, pre-choice holding, and match-cue touch detection share each sampled
+contact, so one consumer cannot discard evidence needed by another.
 
 During required initiation holds, a distant touch fails the trial if there is no on-cue
 contact within 50 ms before or after it. The safety region extends 350 pixels beyond
 each edge of the original cue rectangle; only touches outside that region trigger this
-rule. The short wait allows coincident contacts to arrive in neighboring polls.
+rule. The 50 ms wait starts at the first observation of a suspicious touch, allowing
+queued companions to arrive in neighboring polls; coincidence still uses their event times.
+The guard retains up to eight merged contact windows. A steady hold updates one window,
+with no added waits or display flips. Input older than the retained history cannot alone
+establish an automatic violation, and cannot substitute for fresh hold evidence.
 With `hold_before_choice=true`, this rule continues through all pre-choice phases.
 Both held contact and buffered taps count; an idle cursor alone does not.
 Nearby off-cue touches still use the normal hold-loss tolerance and never count toward

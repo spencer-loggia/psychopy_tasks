@@ -1,4 +1,5 @@
 import unittest
+from dataclasses import replace
 from unittest.mock import patch
 
 from bin.touch_input import (
@@ -211,13 +212,13 @@ class OffCueTouchGuardTests(unittest.TestCase):
                                                   on_cue=False, far_from_cue=True))
                     self.assertFalse(guard.pending)
 
-    def test_unaccompanied_touch_waits_only_50_ms_and_keeps_original_timestamp(self):
+    def test_unaccompanied_touch_waits_50_ms_from_observation_and_keeps_event_time(self):
         guard = OffCueTouchGuard()
         first = self.sample(105, contact="buffered", event_ms=100)
         self.assertIsNone(guard.update(first, on_cue=False, far_from_cue=True))
-        for ms in (120, 140, 150):
+        for ms in (120, 140, 150, 155):
             self.assertIsNone(guard.update(self.sample(ms), on_cue=False, far_from_cue=True))
-        self.assertIs(guard.update(self.sample(150.001, contact="none"),
+        self.assertIs(guard.update(self.sample(155.001, contact="none"),
                                   on_cue=False, far_from_cue=True), first)
         self.assertEqual(guard.touch_time_ns(first), 100_000_000)
 
@@ -255,7 +256,7 @@ class OffCueTouchGuardTests(unittest.TestCase):
                 guard = OffCueTouchGuard()
                 sample = self.sample(110, contact="buffered", event_ms=event_ms)
                 guard.update(sample, on_cue=False, far_from_cue=True, before_perf_ns=100_000_000)
-                violation = guard.update(self.sample(151, contact="none"), on_cue=False,
+                violation = guard.update(self.sample(161, contact="none"), on_cue=False,
                                          far_from_cue=True, before_perf_ns=100_000_000)
                 self.assertEqual(violation is sample, event_ms < 100)
 
@@ -267,8 +268,72 @@ class OffCueTouchGuardTests(unittest.TestCase):
                                       on_cue=True, far_from_cue=False, before_perf_ns=100_000_000))
         self.assertFalse(guard.pending)
 
+    def test_delayed_stray_touch_checks_earlier_on_cue_evidence_not_only_latest(self):
+        guard = OffCueTouchGuard()
+        for ms in range(0, 101, 10):
+            guard.update(self.sample(ms), on_cue=True, far_from_cue=False)
+        self.assertIsNone(guard.update(self.sample(110, contact="buffered", event_ms=30),
+                                      on_cue=False, far_from_cue=True))
+        self.assertFalse(guard.pending)
+
+    def test_held_companion_uses_validated_press_time_after_delayed_poll(self):
+        guard = OffCueTouchGuard()
+        guard.update(self.sample(100), on_cue=False, far_from_cue=True)
+        companion = replace(self.sample(160, contact="buffered", event_ms=130),
+                            buttons=(True, False, False))
+        self.assertIsNone(guard.update(companion, on_cue=True, far_from_cue=False))
+        self.assertFalse(guard.pending)
+
+    def test_delayed_stray_touch_allows_next_poll_to_deliver_its_companion(self):
+        guard = OffCueTouchGuard()
+        self.assertIsNone(guard.update(self.sample(180, contact="buffered", event_ms=100),
+                                      on_cue=False, far_from_cue=True))
+        self.assertTrue(guard.pending)
+        self.assertIsNone(guard.update(self.sample(182, contact="buffered", event_ms=120),
+                                      on_cue=True, far_from_cue=False))
+        self.assertFalse(guard.pending)
+
+    def test_contact_history_does_not_excuse_a_touch_between_separated_contacts(self):
+        guard = OffCueTouchGuard()
+        for ms in (0, 200):
+            guard.update(self.sample(ms), on_cue=True, far_from_cue=False)
+        touch = self.sample(210, contact="buffered", event_ms=100)
+        self.assertIsNone(guard.update(touch, on_cue=False, far_from_cue=True))
+        self.assertIs(guard.update(self.sample(261, contact="none"), on_cue=False, far_from_cue=True), touch)
+
+    def test_late_companion_outside_event_time_window_still_violates(self):
+        guard = OffCueTouchGuard()
+        touch = self.sample(180, contact="buffered", event_ms=100)
+        guard.update(touch, on_cue=False, far_from_cue=True)
+        guard.update(self.sample(182, contact="buffered", event_ms=151), on_cue=True, far_from_cue=False)
+        self.assertIs(guard.update(self.sample(231, contact="none"), on_cue=False, far_from_cue=True), touch)
+
 
 class TouchHoldTrackerTests(unittest.TestCase):
+    def test_held_recontact_uses_press_time_only_to_establish_timely_recovery(self):
+        for press_s, valid in ((10.2, True), (10.45, True), (10.450001, False), (10.0, False), (9.9, False)):
+            with self.subTest(press_s=press_s):
+                tracker = TouchHoldTracker(.4, max_break_s=.35, confirmation_window_s=.1)
+                tracker.update(True, 10)
+                tracker.update(False, 10.1)
+                result = tracker.update(True, 10.6, press_perf_ns=round(press_s * 1e9))
+                self.assertEqual(result.qualified, valid)
+                self.assertEqual(result.released, not valid)
+                if valid:
+                    self.assertIsNone(result.missing_since_perf_ns)
+
+    def test_press_timestamp_cannot_revive_a_hold_already_declared_released(self):
+        tracker = TouchHoldTracker(.1, max_break_s=.35)
+        tracker.update(True, 10)
+        tracker.update(False, 10.1)
+        self.assertTrue(tracker.update(False, 10.451).released)
+        self.assertTrue(tracker.update(True, 10.5, press_perf_ns=10_200_000_000).released)
+
+    def test_invalid_press_timestamp_is_rejected(self):
+        for press_ns in (float("nan"), float("inf"), 11_000_000_000):
+            with self.subTest(press_ns=press_ns), self.assertRaisesRegex(ValueError, "press time"):
+                TouchHoldTracker(.1).update(True, 10, press_perf_ns=press_ns)
+
     def test_afc_tolerance_includes_350_ms_but_default_requires_current_contact(self):
         self.assertEqual(AFC_HOLD_MAX_BREAK_S, .350)
         for recovered in (False, True):

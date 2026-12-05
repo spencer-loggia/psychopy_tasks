@@ -22,8 +22,9 @@ AFC_TOUCH_ACQUIRE_WINDOW_S = 0.050
 AFC_HOLD_MAX_BREAK_S = 0.350
 AFC_HOLD_CONFIRMATION_WINDOW_S = 0.100
 AFC_HOLD_HITBOX_SCALE = 1.20
-AFC_OFF_CUE_MARGIN_PX = 350.0
+AFC_OFF_CUE_MARGIN_PX = 600.0
 AFC_OFF_CUE_COINCIDENCE_WINDOW_S = 0.050
+AFC_OFF_CUE_RECOVERY_WINDOW_S = 0.250
 
 
 @dataclass(frozen=True)
@@ -71,15 +72,16 @@ class MousePressSample:
 
 
 class OffCueTouchGuard:
-    """Reject distant touches without on-cue contact within 50 ms either way.
+    """Allow distant touches with a companion or recovery on the cue.
 
-    Allow one observation window for queued companion contacts to arrive.
-    Merge their +/-50 ms windows, keeping at most eight disjoint windows; a
+    On-cue contact excuses a distant touch up to 50 ms later (coincidence) or
+    250 ms earlier (recovery). Merge these windows, keeping at most eight; a
     steady hold only updates one interval. The presenter supplies the geometry.
     """
 
     def __init__(self) -> None:
-        self._window_ns = round(AFC_OFF_CUE_COINCIDENCE_WINDOW_S * 1_000_000_000)
+        self._coincidence_ns = round(AFC_OFF_CUE_COINCIDENCE_WINDOW_S * 1_000_000_000)
+        self._recovery_ns = round(AFC_OFF_CUE_RECOVERY_WINDOW_S * 1_000_000_000)
         self._on_cue_windows: list[tuple[int, int]] = []
         self._history_floor_ns: Optional[int] = None
         self._pending: Optional[MousePressSample] = None
@@ -93,7 +95,7 @@ class OffCueTouchGuard:
         return sample.timestamp_perf_ns if sample.press_started else sample.observed_perf_ns
 
     def _record_on_cue(self, contact_ns: int) -> None:
-        start, end = contact_ns - self._window_ns, contact_ns + self._window_ns
+        start, end = contact_ns - self._recovery_ns, contact_ns + self._coincidence_ns
         if self._on_cue_windows and self._on_cue_windows[-1][0] <= start <= self._on_cue_windows[-1][1]:
             previous_start, previous_end = self._on_cue_windows[-1]
             self._on_cue_windows[-1] = (previous_start, max(previous_end, end))
@@ -111,7 +113,7 @@ class OffCueTouchGuard:
             self._history_floor_ns = max(self._history_floor_ns or merged[-9][1], merged[-9][1])
         self._on_cue_windows = merged[-8:]
 
-    def _has_companion(self, touch_ns: int) -> bool:
+    def _has_on_cue_contact(self, touch_ns: int) -> bool:
         # Do not infer an automatic violation from evidence older than the
         # retained history. Such input still cannot qualify the normal hold.
         return ((self._history_floor_ns is not None and touch_ns <= self._history_floor_ns)
@@ -126,18 +128,18 @@ class OffCueTouchGuard:
                 self._record_on_cue(sample.timestamp_perf_ns)
             if sample.down:
                 self._record_on_cue(sample.observed_perf_ns)
-            if self._pending is not None and self._has_companion(self.touch_time_ns(self._pending)):
+            if self._pending is not None and self._has_on_cue_contact(self.touch_time_ns(self._pending)):
                 self._pending = None
 
         touch_ns = self.touch_time_ns(sample)
         if (sample.active and far_from_cue
                 and (before_perf_ns is None or touch_ns < before_perf_ns)
-                and not self._has_companion(touch_ns)
+                and not self._has_on_cue_contact(touch_ns)
                 and self._pending is None):
             self._pending = sample
 
         if (self._pending is not None
-                and sample.observed_perf_ns > self._pending.observed_perf_ns + self._window_ns):
+                and sample.observed_perf_ns > self._pending.observed_perf_ns + self._recovery_ns):
             return self._pending
         return None
 

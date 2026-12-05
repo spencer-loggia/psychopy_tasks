@@ -2486,7 +2486,7 @@ def present_trial_with_persistent_dots(
             if before_perf_ns is None or not off_cue_guard.pending:
                 return False
             # A pre-choice tap may first arrive during the opening flip. Resolve
-            # its short coincidence window before accepting a choice or reward.
+            # its recovery window before accepting a choice or reward.
             _core.wait(AFC_INPUT_POLL_INTERVAL_S)
             touch_sample = mouse_presses.poll()
 

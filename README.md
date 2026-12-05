@@ -946,7 +946,7 @@ For `active_foraging`:
 - Each block writes one `active_foraging_settings` JSON message with effective gate,
   hold, and presentation settings, including defaults. Its implementation section records
   the 350 ms hold-break tolerance, 100 ms hold-confirmation window, 1.20 hold-region scale,
-  350-pixel off-cue safety margin and 50 ms coincidence window,
+  600-pixel off-cue safety margin, 50 ms coincidence window, and 250 ms excursion recovery window,
   2 ms input poll interval, 50 ms touch-target acquisition window, fixation acceptance/radius
   tolerances, and flip-submission lead fraction.
   Initial values and timestamped `live_setting` confirmations/applications remain in
@@ -1776,17 +1776,19 @@ be rescued. Initiation, pre-choice holding, and match-cue touch detection share 
 contact, so one consumer cannot discard evidence needed by another.
 
 During required initiation holds, a distant touch fails the trial if there is no on-cue
-contact within 50 ms before or after it. The safety region extends 350 pixels beyond
+contact within 50 ms before it and no return to the cue within 250 ms after it.
+Nearly coincident on-cue contacts still excuse distant touches. The safety region extends 600 pixels beyond
 each edge of the original cue rectangle; only touches outside that region trigger this
-rule. The 50 ms wait starts at the first observation of a suspicious touch, allowing
-queued companions to arrive in neighboring polls; coincidence still uses their event times.
+rule. The 250 ms decision window starts at the first observation of a suspicious touch,
+allowing queued contacts to arrive in neighboring polls; coincidence and recovery use
+their event times. Repeated distant touches do not restart the pending window.
 The guard retains up to eight merged contact windows. A steady hold updates one window,
 with no added waits or display flips. Input older than the retained history cannot alone
 establish an automatic violation, and cannot substitute for fresh hold evidence.
 With `hold_before_choice=true`, this rule continues through all pre-choice phases.
 Both held contact and buffered taps count; an idle cursor alone does not.
 Nearby off-cue touches still use the normal hold-loss tolerance and never count toward
-a valid hold. The 350-pixel safety margin does not enlarge the hold region or choice targets.
+a valid hold. The 600-pixel safety margin does not enlarge the hold region or choice targets.
 This rule also covers buffered touches timestamped before the choice-opening flip and
 detected after it. Touches at or after choice onset are handled as choices.
 
@@ -1796,8 +1798,8 @@ with `reason=off_cue_touch` and the position in the message log. These tolerance
 the shared main-task presenter; touch-and-hold training retains its separate release behavior.
 Active-foraging block settings
 record `hold_max_break_s`, `hold_confirmation_window_s`, `hold_hitbox_scale`,
-`hold_off_cue_touch_aborts`, `hold_off_cue_margin_px`, and
-`hold_off_cue_coincidence_window_s` for analysis.
+`hold_off_cue_touch_aborts`, `hold_off_cue_margin_px`,
+`hold_off_cue_coincidence_window_s`, and `hold_off_cue_recovery_window_s` for analysis.
 The thresholds bound software tolerance; their effect on false positives and false negatives
 still needs observation on the rig. In active foraging, the normal
 outcome interval without pump pulses precedes the full inter-trial interval. When a fixation cross is enabled, it is white

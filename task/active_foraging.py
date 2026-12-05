@@ -75,7 +75,7 @@ from bin.dot_fixation import (
 )
 from bin.touch_input import (
     AFC_HOLD_CONFIRMATION_WINDOW_S, AFC_HOLD_HITBOX_SCALE, AFC_HOLD_MAX_BREAK_S,
-    AFC_OFF_CUE_MARGIN_PX, AFC_OFF_CUE_COINCIDENCE_WINDOW_S,
+    AFC_OFF_CUE_MARGIN_PX, AFC_OFF_CUE_COINCIDENCE_WINDOW_S, AFC_OFF_CUE_RECOVERY_WINDOW_S,
     AFC_INPUT_POLL_INTERVAL_S, AFC_TOUCH_ACQUIRE_WINDOW_S,
 )
 from bin.pump_control import PumpPulseControl
@@ -964,6 +964,7 @@ def run_task(
             "hold_off_cue_touch_aborts": True,
             "hold_off_cue_margin_px": AFC_OFF_CUE_MARGIN_PX,
             "hold_off_cue_coincidence_window_s": AFC_OFF_CUE_COINCIDENCE_WINDOW_S,
+            "hold_off_cue_recovery_window_s": AFC_OFF_CUE_RECOVERY_WINDOW_S,
             "input_poll_interval_s": AFC_INPUT_POLL_INTERVAL_S,
             "touch_acquire_window_s": AFC_TOUCH_ACQUIRE_WINDOW_S,
             "fixation_accept_fraction": FIXATION_ACCEPT_FRACTION,

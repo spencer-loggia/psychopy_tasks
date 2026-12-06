@@ -192,7 +192,7 @@ class ActiveForagingFixationTests(unittest.TestCase):
                 hold_cue_to_init_time_s=0.0, setup_mouse=None, stop_after_s=None,
                 require_hold=None, rotation=0, choice_delay=None, on_poll=None,
                 pre_options_cue_duration=0, pre_options_delay=0,
-                detect_pre_options_cue_touch=False):
+                detect_pre_options_cue_touch=False, cue_size=20, initiation_hitbox_scale=1.5):
         clock = FakeClock()
         module, psychopy = load_presenter(clock)
         window = Display(clock)
@@ -277,7 +277,8 @@ class ActiveForagingFixationTests(unittest.TestCase):
                 require_saccade_to_all_options=require_saccade_to_all_options,
                 msg_logger=msg_logger,
                 on_choice_start=choice_callback if on_choice_start is not None or hold_cue else None,
-                onset_cue=Stimulus() if hold_cue else None,
+                onset_cue=Stimulus(size=(cue_size, cue_size)) if hold_cue else None,
+                initiation_hitbox_scale=initiation_hitbox_scale,
                 pressed_onset_cue=Stimulus() if hold_cue else None,
                 hold_before_choice=hold_cue if require_hold is None else require_hold,
                 hold_cue_to_init_time_s=hold_cue_to_init_time_s,
@@ -754,6 +755,24 @@ class ActiveForagingFixationTests(unittest.TestCase):
                     self.assertNotIn("options_dot", names)
                     self.assertNotIn("choice_start", names)
                     self.assertEqual("cue_touch" in names, delay == 0)
+
+    def test_active_foraging_fixed_cue_and_hitbox_boundaries(self):
+        for rotation, position in itertools.product(
+            (0, 90, 180, 270), ((175, 175), (-175, -175), (176, 0), (0, -176)),
+        ):
+            accepted = max(abs(value) for value in position) <= 175
+            with self.subTest(rotation=rotation, position=position):
+                def setup(clock, window, mouse):
+                    mouse.getPressed.side_effect = lambda **kw: ((True, False, False), (0, 0, 0))
+                    mouse.getPos.return_value = ParticipantView(rotation).to_native(position)
+
+                _, events, metadata, _, _, _ = self.present(
+                    hold_cue=True, cue_size=300, initiation_hitbox_scale=350 / 300,
+                    hold_cue_to_init_time_s=.05, setup_mouse=setup, stop_after_s=.6,
+                    rotation=rotation, sequential=False, memory=False, gated=False,
+                )
+                self.assertEqual(any(e["event"] == "choice_start" for e in events), accepted)
+                self.assertNotIn("initiation_cue_released", metadata)
 
     def test_enlarged_cue_hitbox_applies_to_acquisition_and_holding(self):
         for rotation in (0, 90, 180, 270):

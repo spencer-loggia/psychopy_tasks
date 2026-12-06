@@ -63,10 +63,11 @@
   "placement_distribution": "uniform",
   "stroke_linejoin": "round",
   "stroke_linecap": "round",
-  "image_size": [350, 350],
+  "image_size": [210, 210],
   "display_margin": [200, 200, 600, 400], 
+  "block_context_symbol": "A",
 
-  "initiation_cue_center_position": [400, -700],
+  "initiation_cue_center_position": [400, -650],
   "initiation_cue_style": "dotted_checker",
 
   "self_initiation": true,

@@ -1969,11 +1969,13 @@ def make_onset_cue_stim(
     style: str = "checker",
     cue_color: Optional[Tuple[int, int, int]] = None,
     pressed: bool = False,
+    size_px: Optional[int] = None,
 ):
     """Create a checker, dotted checker, or blob cue with a Gaussian alpha mask.
 
     Parameters:
     - size_frac: fraction of min(window size) for cue edge length
+    - size_px: optional fixed cue edge length, overriding size_frac
     - cells: number of checkerboard cells per side
     - sigma_frac: sigma expressed as a fraction of cue width
     - zero_threshold: values <= this threshold in [0..255] are set to 0 in the mask
@@ -1982,7 +1984,7 @@ def make_onset_cue_stim(
       ``cue_color`` that fades into the background
     - pressed: darken the cue to provide immediate press feedback
     """
-    w = int(max(4, min(win.size) * float(size_frac)))
+    w = int(max(4, size_px if size_px is not None else min(win.size) * float(size_frac)))
     if w <= 0:
         w = 400
     cue_image = build_initiation_cue_image(
@@ -2015,11 +2017,13 @@ def make_initiation_cue_stims(
     style: str,
     position: Tuple[float, float] = (0.0, 0.0),
     ori: float = 0.0,
+    size_px: Optional[int] = None,
 ) -> Tuple[visual.ImageStim, visual.ImageStim]:
     """Build matched idle and darkened initiation cues for a task."""
     cue_kwargs = {
         "bg_rgb_255": bg_rgb_255,
         "size_frac": 0.125,
+        "size_px": size_px,
         "cells": 8,
         "sigma_frac": 0.22,
         "zero_threshold": 1,
@@ -2080,6 +2084,7 @@ def present_trial_with_persistent_dots(
     on_choice_start: Optional[Callable[[], None]] = None,
     require_saccade_to_all_options: bool = True,
     choice_delay: Optional[float] = None,
+    initiation_hitbox_scale: float = AFC_HOLD_HITBOX_SCALE,
 ):
     """Present stimuli one at a time, leave faint dots at their locations,
     show all dots for `choice_time`, then clear.
@@ -2209,7 +2214,7 @@ def present_trial_with_persistent_dots(
             cue_width, cue_height = (200.0, 200.0)
         cue_x, cue_y = getattr(onset_cue, "pos", (0.0, 0.0))
         # Use the same enlarged cue hit box for acquisition and holding.
-        scale = AFC_HOLD_HITBOX_SCALE
+        scale = initiation_hitbox_scale
         return bool(
             abs(float(position[0]) - float(cue_x)) <= float(cue_width) * scale / 2.0
             and abs(float(position[1]) - float(cue_y)) <= float(cue_height) * scale / 2.0

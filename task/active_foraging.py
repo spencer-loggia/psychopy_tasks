@@ -74,7 +74,7 @@ from bin.dot_fixation import (
     FIXATION_ACCEPT_FRACTION, FIXATION_RADIUS_EPSILON_PX,
 )
 from bin.touch_input import (
-    AFC_HOLD_CONFIRMATION_WINDOW_S, AFC_HOLD_HITBOX_SCALE, AFC_HOLD_MAX_BREAK_S,
+    AFC_HOLD_CONFIRMATION_WINDOW_S, AFC_HOLD_MAX_BREAK_S,
     AFC_INPUT_POLL_INTERVAL_S, AFC_TOUCH_ACQUIRE_WINDOW_S,
 )
 from bin.pump_control import PumpPulseControl
@@ -101,6 +101,11 @@ from task.active_foraging_timing import (
     run_outcome_interval,
     validate_duration_for_presentation_mode,
 )
+
+
+INITIATION_CUE_SIZE_PX = 300
+INITIATION_HITBOX_SIZE_PX = 350
+INITIATION_HITBOX_SCALE = INITIATION_HITBOX_SIZE_PX / INITIATION_CUE_SIZE_PX
 
 
 def _build_behavior_fieldnames(num_afc: int) -> List[str]:
@@ -730,6 +735,7 @@ def run_task(
             bg_rgb_255=bg,
             cue_color=init_dot_color if init_dot_color is not None else dot_color,
             style=initiation_cue_style,
+            size_px=INITIATION_CUE_SIZE_PX,
             position=onset_position,
             ori=stimulus_rotation_degrees,
         )
@@ -959,7 +965,9 @@ def run_task(
         "implementation": {
             "hold_max_break_s": AFC_HOLD_MAX_BREAK_S,
             "hold_confirmation_window_s": AFC_HOLD_CONFIRMATION_WINDOW_S,
-            "hold_hitbox_scale": AFC_HOLD_HITBOX_SCALE,
+            "hold_hitbox_scale": INITIATION_HITBOX_SCALE,
+            "initiation_cue_size_px": INITIATION_CUE_SIZE_PX,
+            "initiation_hitbox_size_px": INITIATION_HITBOX_SIZE_PX,
             "input_poll_interval_s": AFC_INPUT_POLL_INTERVAL_S,
             "touch_acquire_window_s": AFC_TOUCH_ACQUIRE_WINDOW_S,
             "fixation_accept_fraction": FIXATION_ACCEPT_FRACTION,
@@ -1063,6 +1071,7 @@ def run_task(
                 bg_rgb_255=bg,
                 onset_cue=onset_stim,
                 pressed_onset_cue=pressed_onset_stim,
+                initiation_hitbox_scale=INITIATION_HITBOX_SCALE,
                 hold_before_choice=hold_before_choice,
                 hold_cue_to_init_time_s=hold_cue_to_init_time_s,
                 white_fixation_until_choice=True,

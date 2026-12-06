@@ -502,6 +502,7 @@ class ActiveForagingTaskTests(unittest.TestCase):
         prepare.assert_called_once()
         self.assertEqual(prepare.call_args.kwargs["placement_distribution"],
                          placement_options.get("placement_distribution", "circle"))
+        self.assertEqual(utils.make_initiation_cue_stims.call_args.kwargs["size_px"], 300)
         cue_pos = utils.make_initiation_cue_stims.call_args.kwargs["position"]
         self.assertEqual(
             cue_pos,
@@ -569,7 +570,9 @@ class ActiveForagingTaskTests(unittest.TestCase):
         ))
         self.assertEqual(block_settings["implementation"]["hold_max_break_s"], 0.200)
         self.assertEqual(block_settings["implementation"]["hold_confirmation_window_s"], 0.100)
-        self.assertEqual(block_settings["implementation"]["hold_hitbox_scale"], 1.50)
+        self.assertEqual(block_settings["implementation"]["hold_hitbox_scale"], 350 / 300)
+        self.assertEqual(block_settings["implementation"]["initiation_cue_size_px"], 300)
+        self.assertEqual(block_settings["implementation"]["initiation_hitbox_size_px"], 350)
         self.assertEqual(block_settings["implementation"]["input_poll_interval_s"], 0.002)
         self.assertEqual(block_settings["implementation"]["touch_acquire_window_s"], 0.050)
         if change_fixation:

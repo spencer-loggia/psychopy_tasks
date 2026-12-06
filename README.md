@@ -945,7 +945,7 @@ For `active_foraging`:
 
 - Each block writes one `active_foraging_settings` JSON message with effective gate,
   hold, and presentation settings, including defaults. Its implementation section records
-  the 200 ms hold-break tolerance, 100 ms hold-confirmation window, 1.50 initiation/hold hitbox scale,
+  the 200 ms hold-break tolerance, 100 ms hold-confirmation window, 300 × 300 px initiation cue, 350 × 350 px initiation/hold hit box,
   2 ms input poll interval, 50 ms touch-target acquisition window, fixation acceptance/radius
   tolerances, and flip-submission lead fraction.
   Initial values and timestamped `live_setting` confirmations/applications remain in
@@ -1761,8 +1761,9 @@ evidence must span the requested duration; an isolated tap or a stationary curso
 complete a required hold. A touch released during the pressed-feedback flip needs renewed
 contact before initiation can qualify, including when the requested duration is zero.
 
-The initiation hit box is 1.50 times the visible cue width and height (25% of each dimension
-added at each edge), for both acquisition and holding. Missing
+Active foraging uses a fixed 300 × 300 pixel initiation cue and a centered
+350 × 350 pixel hit box for both acquisition and holding: 25 pixels beyond each cue edge.
+Other tasks retain the shared default hit box of 1.50 times the cue width and height. Missing
 contact can recover within 200 ms without restarting the hold. Pre-choice transitions require
 contact evidence from the last 100 ms and a position inside the hold region. Older evidence
 pauses progression until renewed contact arrives; cursor position alone never refreshes it.

@@ -11,6 +11,9 @@ from .automatic_recalibration import OffsetRecalibration
 # A busy acquisition thread has not reported a fixation loss. Consumers must
 # preserve their previous state for this result, but still service deadlines.
 FIXATION_UNAVAILABLE = object()
+# A tolerated blink preserves an acquired fixation, but cannot authorize a
+# new stimulus or reward until a fresh in-window sample arrives.
+FIXATION_BLINK = object()
 FIXATION_ACCEPT_FRACTION = 1.0 - 1e-6
 FIXATION_RADIUS_EPSILON_PX = 1e-9
 
@@ -56,12 +59,22 @@ class DotFixationGate:
     Targets, gaze, screen size and radius use participant-view pixels. UART
     acquisition calls ``observe``, which maps camera samples into this space.
     The presentation thread reads ``status`` without waiting for the worker.
+    An optional blink allowance preserves an already acquired sustained
+    fixation; acquisition still requires a complete valid dwell.
     """
 
     def __init__(self, settings, *, fixation_criteria_s, fixation_window_radius,
-                 sustained=False):
+                 sustained=False, blink_tolerance_s=0):
         self.fixation_criteria_s = _positive_setting(fixation_criteria_s, "fixation_criteria_s")
         self.fixation_window_radius = _positive_setting(fixation_window_radius, "fixation_window_radius")
+        try:
+            if isinstance(blink_tolerance_s, bool):
+                raise ValueError
+            self.blink_tolerance_s = float(blink_tolerance_s)
+        except (TypeError, ValueError):
+            raise ValueError("blink_tolerance_s must be non-negative and finite") from None
+        if not math.isfinite(self.blink_tolerance_s) or self.blink_tolerance_s < 0:
+            raise ValueError("blink_tolerance_s must be non-negative and finite")
         self._calibration = replace(settings.calibration)
         self._max_gap_s = settings.uart.max_sample_age_s
         self.recalibration = OffsetRecalibration(settings.calibration, max_gap_s=self._max_gap_s)
@@ -78,6 +91,7 @@ class DotFixationGate:
         self._sustained = sustained
         self._accepted_index = None
         self._break_latched = False
+        self._blink_started_s = None
         self.break_perf_s = None
 
     def start(self, positions, *, screen_size, onset_perf_s):
@@ -102,6 +116,7 @@ class DotFixationGate:
             self._last_state = None
             self._accepted_index = None
             self._break_latched = False
+            self._blink_started_s = None
             self.break_perf_s = None
             self._recalibrated_targets.clear()
             self.recalibration.reset_history()
@@ -137,9 +152,22 @@ class DotFixationGate:
                     state.timestamp_perf_s == previous.timestamp_perf_s if same_sample else
                     0 < state.timestamp_perf_s - previous.timestamp_perf_s <= self._max_gap_s
                 )
-                if not (in_window and continuous) and not self._break_latched:
-                    self.break_perf_s = state.timestamp_perf_s
+                blink = (not state.valid and state.rejection_reason == "blink"
+                         and self.blink_tolerance_s > 0)
+                if blink and self._blink_started_s is None:
+                    self._blink_started_s = state.timestamp_perf_s
+                # The first blink anchors one deadline. Later blink frames,
+                # or a late return before the next poll, cannot extend it.
+                within_blink_limit = (
+                    self._blink_started_s is None
+                    or state.timestamp_perf_s <= self._blink_started_s + self.blink_tolerance_s
+                )
+                if not (continuous and within_blink_limit and (in_window or blink)) and not self._break_latched:
+                    self.break_perf_s = (state.timestamp_perf_s if within_blink_limit else
+                                         self._blink_started_s + self.blink_tolerance_s)
                     self._break_latched = True
+                if in_window:
+                    self._blink_started_s = None
                 return
             for target, window in zip(self._targets, self._windows):
                 in_window = position is not None and math.dist(
@@ -167,6 +195,9 @@ class DotFixationGate:
         try:
             if radius == self.fixation_window_radius:
                 return False
+            # Re-evaluate a radius edit on fresh gaze after a tolerated blink.
+            if self._blink_started_s is not None and not self._break_latched:
+                return None
             self.fixation_window_radius = radius
             if not (self._sustained and self._accepted_index is not None):
                 self._onset_perf_s = max(self._onset_perf_s, now_s)
@@ -202,7 +233,7 @@ class DotFixationGate:
         return first_entry is not None and first_entry <= deadline_perf_s
 
     def status(self, *, now_s):
-        """Return an accepted index, None for loss/expiry, or unavailable.
+        """Return an index, None for loss/expiry, or a blink/unavailable sentinel.
 
         Lock contention cannot invalidate a fresh acceptance. Its freshness
         budget remains anchored to the camera sample that supported the last
@@ -212,6 +243,9 @@ class DotFixationGate:
         if self._break_latched:
             return None
         if not self._lock.acquire(blocking=False):
+            blink_start = self._blink_started_s
+            if blink_start is not None and now_s > blink_start + self.blink_tolerance_s:
+                return None
             sample_s = self._last_accepted_sample_s
             if sample_s is not None and not 0 <= now_s - sample_s <= self._max_gap_s:
                 return None
@@ -221,6 +255,11 @@ class DotFixationGate:
                 return None
             if self._sustained and self._accepted_index is not None:
                 sample_s = self._last_state.timestamp_perf_s
+                if (self._blink_started_s is not None
+                        and now_s > self._blink_started_s + self.blink_tolerance_s):
+                    self.break_perf_s = self._blink_started_s + self.blink_tolerance_s
+                    self._break_latched = True
+                    return None
                 if (sample_s > now_s and self._last_accepted_sample_s is not None
                         and 0 <= now_s - self._last_accepted_sample_s <= self._max_gap_s):
                     # Acquisition may publish just after the caller reads its
@@ -228,6 +267,8 @@ class DotFixationGate:
                     return FIXATION_UNAVAILABLE
                 if 0 <= now_s - sample_s <= self._max_gap_s:
                     self._last_accepted_sample_s = sample_s
+                    if self._blink_started_s is not None:
+                        return FIXATION_BLINK
                     return self._accepted_index
                 self.break_perf_s = now_s
                 self._break_latched = True
@@ -268,6 +309,7 @@ class DotFixationGate:
             self._accepted_index = None
             self._last_state = None
             self._break_latched = False
+            self._blink_started_s = None
             self.break_perf_s = None
             self.recalibration.reset_history()
         finally:

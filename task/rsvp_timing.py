@@ -2,7 +2,11 @@
 
 import time
 
-from bin.frame_timing import FrameTransitionScheduler, flip_with_timestamps, plan_frame_duration, wait_until
+from bin.frame_timing import (
+    FrameTransitionScheduler, flip_with_timestamps, plan_frame_duration,
+    wait_until, wait_until_flip_submission,
+)
+from bin.touch_input import AFC_INPUT_POLL_INTERVAL_S
 from bin.logger import option_position_columns, option_position_values
 
 
@@ -25,7 +29,7 @@ class RSVPSequence:
 
     def __init__(self, *, win, fps, duration, iti, n, draw, poll, logger,
                  behavior_logger, message_logger=None, show_preview=lambda *args: None,
-                 on_interrupted_clear=None):
+                 on_interrupted_clear=None, onset_ready=None):
         self.win = win
         self.duration = plan_frame_duration(duration, fps, minimum_frames=1)
         self.iti = plan_frame_duration(iti, fps, minimum_frames=1 if iti > 0 else 0)
@@ -36,6 +40,7 @@ class RSVPSequence:
         self.behavior = behavior_logger
         self.messages = message_logger
         self.on_interrupted_clear = on_interrupted_clear
+        self.onset_ready = onset_ready
         self.preview = show_preview
         self.scheduler = FrameTransitionScheduler(1 / fps)
         self.trial_num = 0
@@ -45,14 +50,26 @@ class RSVPSequence:
     def flip(self, event, *, item=None, target=None, requested_duration=None,
              before_flip=None, trial_num=None):
         self.draw(item)
-        if target is None:
-            if before_flip is not None:
-                before_flip()
-            timing = flip_with_timestamps(self.win)
-        else:
-            timing = self.scheduler.flip_at(
-                self.win, target, poll_callback=self.poll, before_flip_callback=before_flip,
-            )
+        if target is not None and not wait_until_flip_submission(
+            target, self.scheduler.frame_duration_s, poll_callback=self.poll,
+        ):
+            return None
+        if item is not None and self.onset_ready is not None:
+            if self.poll():
+                return None
+            while not self.onset_ready():
+                # Keep grey on screen through a blink. The next stimulus
+                # starts a new schedule when gaze returns; this deliberate
+                # delay is not a missed display deadline.
+                target = None
+                if not wait_until(time.perf_counter() + AFC_INPUT_POLL_INTERVAL_S,
+                                  poll_callback=self.poll):
+                    return None
+        if before_flip is not None:
+            before_flip()
+        timing = flip_with_timestamps(self.win)
+        if target is not None:
+            self.scheduler.record(target, timing.actual_perf_s)
         if timing is not None:
             self.logger.log_frame_flip(
                 trial_num=self.current_trial if trial_num is None else trial_num, event=event,

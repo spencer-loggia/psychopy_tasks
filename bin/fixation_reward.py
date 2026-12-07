@@ -6,7 +6,7 @@ import threading
 import random
 
 from .eye_tracking import FixationWindow
-from .dot_fixation import FIXATION_UNAVAILABLE
+from .dot_fixation import FIXATION_BLINK, FIXATION_UNAVAILABLE
 
 
 class SustainedFixationReward:
@@ -36,17 +36,24 @@ class SustainedFixationReward:
             raise ValueError("fixation_reward_jitter must be smaller than fixation_reward_interval")
         self.rng = rng or random.Random()
         self.active = False
+        self.blinking = False
+        self.presentation_ready = False
         self.next_reward_s = math.inf
         self.blocked_until_s = -math.inf
         self.broken_at_s = None
 
     def poll(self, *, now_s):
-        """Return acquired, broken, waiting, active or unavailable."""
+        """Return acquired, broken, waiting, active, blinking or unavailable."""
+        self.presentation_ready = False
         if now_s < self.blocked_until_s:
             return "waiting"
         status = self.gate.status(now_s=now_s) if self.gate is not None else 1
         if status is FIXATION_UNAVAILABLE:
             return "unavailable"
+        if status is FIXATION_BLINK:
+            self.blinking = True
+            return "blinking"
+        self.blinking = False
         if status is None:
             if self.active:
                 self.broken_at_s = self.gate.break_perf_s
@@ -55,6 +62,7 @@ class SustainedFixationReward:
                 self.inhibit(now_s=now_s, duration_s=self.timeout)
                 return "broken"
             return "waiting"
+        self.presentation_ready = True
         if not self.active:
             self.active = True
             self.next_reward_s = now_s
@@ -63,7 +71,7 @@ class SustainedFixationReward:
 
     def take_reward(self, *, now_s):
         """Consume one due reward; never deliver a backlog of missed rewards."""
-        if not self.active or now_s < self.next_reward_s:
+        if not self.active or not self.presentation_ready or now_s < self.next_reward_s:
             return False
         self.next_reward_s = (
             math.inf if self.interval is None else
@@ -83,6 +91,8 @@ class SustainedFixationReward:
 
     def inhibit(self, *, now_s, duration_s):
         self.active = False
+        self.blinking = False
+        self.presentation_ready = False
         self.next_reward_s = math.inf
         self.blocked_until_s = max(self.blocked_until_s, now_s + duration_s)
         if self.gate is not None:

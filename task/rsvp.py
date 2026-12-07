@@ -71,6 +71,7 @@ def run_task(cfg, *, screen_config, config_path=None):
     gate = DotFixationGate(
         eye_settings, fixation_criteria_s=cfg.get("fixation_criteria_s", 0.2),
         fixation_window_radius=cfg.get("fixation_window_radius", 100), sustained=True,
+        blink_tolerance_s=cfg.get("fixation_blink_tolerance_s", 0.3),
     ) if eye_settings is not None else None
     policy = SustainedFixationReward(
         gate, fixation_reward_interval=cfg.get("fixation_reward_interval"),
@@ -305,7 +306,10 @@ def run_task(cfg, *, screen_config, config_path=None):
                 now = time.perf_counter()
             if timeout_active:
                 return False
+            was_blinking = policy.blinking
             state = policy.poll(now_s=now)
+            if policy.blinking and not was_blinking:
+                pump.cancel()
             if state == "broken":
                 interrupt("fixation_broken", now, round(policy.broken_at_s * 1e9))
                 return True
@@ -341,6 +345,7 @@ def run_task(cfg, *, screen_config, config_path=None):
             logger=logger, behavior_logger=logs.behavior_logger, show_preview=show_preview,
             message_logger=messages,
             on_interrupted_clear=begin_timeout,
+            onset_ready=lambda: policy.presentation_ready,
         )
 
         def prepare():
@@ -382,6 +387,7 @@ def run_task(cfg, *, screen_config, config_path=None):
                     "initial_fixation_window_radius_px": gate.fixation_window_radius,
                     "max_sample_age_s": eye_settings.uart.max_sample_age_s,
                     "broken_fixation_timeout": policy.timeout,
+                    "fixation_blink_tolerance_s": gate.blink_tolerance_s,
                     "automatic_recalibration": eye_settings.automatic_recalibration,
                 } if gate is not None else {}),
             },

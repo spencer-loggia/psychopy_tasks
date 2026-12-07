@@ -2170,10 +2170,22 @@ cancels rewards. `broken_fixation_timeout` (default zero) must expire before the
 dot reappears and a fresh full fixation can register. A touch, including a short
 buffered tap, similarly blanks the screen and uses `timeout_duration_seconds`.
 Further touches extend that timeout, and a held touch prevents reacquisition.
-The cross remains visible during these blank intervals. Missing/stale gaze or a
-blink breaks an acquired fixation; a brief loss cannot be erased by looking
-back before the next presentation poll. Other tasks retain their existing
-fixation and reward behavior when the new scheduling settings are absent.
+The cross remains visible during these blank intervals. Missing/stale gaze or
+gaze outside the window breaks an acquired fixation; a brief loss cannot be
+erased by looking back before the next presentation poll.
+
+RSVP tolerates tracker-marked blinks for `fixation_blink_tolerance_s` (default
+0.3 seconds; zero disables the allowance) after fixation has been acquired.
+A stimulus already on screen finishes at its scheduled offset. If the next
+stimulus is due while blinking, grey remains on screen until fresh gaze returns
+inside the fixation window. Presentation then resumes with full stimulus and
+ITI durations, without a new acquisition dwell or acquisition reward. Automatic
+rewards and pending pump pulses are suppressed during the blink; an overdue
+reward can resume once gaze is confirmed. Repeated blink samples do not restart
+the allowance. A longer blink, stale samples, other tracking failures, or
+gaze returning outside the window triggers the usual fixation-loss timeout.
+Initial acquisition still requires a continuous valid dwell. Other tasks retain
+their existing fixation and reward behavior.
 
 `n` counts completed, uninterrupted presentations. Every actual stimulus onset
 increments `trial_num`, including interrupted presentations. `behavior_log.tsv`

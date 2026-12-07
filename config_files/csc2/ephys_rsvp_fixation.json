@@ -40,6 +40,7 @@
 
   "fixation_window_radius": 300,
   "fixation_criteria_s": 0.2,
+  "fixation_blink_tolerance_s": 0.3,
   "fixation_reward_interval": 1.0,
   "fixation_reward_jitter": 0.25,
   "broken_fixation_timeout": 3.0,

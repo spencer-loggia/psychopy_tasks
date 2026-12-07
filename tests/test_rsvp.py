@@ -19,7 +19,7 @@ import numpy as np
 
 from bin.afc_stimuli import generate_sampled_trial, load_afc_stimulus_space
 from bin.daqc2_outputs import DOUTPulseEdge, TriggeredDOUTPulseController
-from bin.dot_fixation import DotFixationGate, FIXATION_UNAVAILABLE
+from bin.dot_fixation import DotFixationGate, FIXATION_BLINK, FIXATION_UNAVAILABLE
 from bin.eye_tracking import EyeCalibration, EyeTrackerState, UARTEyeTrackerConfig
 from bin.eye_tracking_config import EyeTrackingSettings, load_eye_tracking_settings
 from bin.fixation_reward import SustainedFixationReward
@@ -52,19 +52,21 @@ class SustainedFixationTests(unittest.TestCase):
         self.assertGreater(policy.next_reward_s,
                            cfg.get('pump_delay_time', 0) + cfg['pump_pulse_time_seconds'])
 
-    def make_gate(self, sustained=True):
+    def make_gate(self, sustained=True, *, blink_tolerance_s=0):
         gate = DotFixationGate(EyeTrackingSettings(
             calibration=EyeCalibration(x_scale=1, y_scale=1),
             uart=UARTEyeTrackerConfig(max_sample_age_s=0.04),
-        ), fixation_criteria_s=0.1, fixation_window_radius=50, sustained=sustained)
+        ), fixation_criteria_s=0.1, fixation_window_radius=50, sustained=sustained,
+            blink_tolerance_s=blink_tolerance_s)
         gate.start([(0, 0)], screen_size=(1000, 600), onset_perf_s=0)
         return gate
 
-    def feed(self, gate, start, end, *, valid=True, position=(0, 0)):
+    def feed(self, gate, start, end, *, valid=True, position=(0, 0), reason=None):
         for ms in range(start, end + 1, 10):
             gate.observe(EyeTrackerState(
                 timestamp_perf_s=ms / 1000, frame_sequence=ms + 1,
                 camera_time_ns=ms * 1_000_000, valid=valid,
+                rejection_reason=reason,
                 x_smooth_px=position[0], y_smooth_px=position[1],
             ))
 
@@ -146,6 +148,114 @@ class SustainedFixationTests(unittest.TestCase):
             self.assertEqual(gate.status(now_s=now), 1)
         self.feed(gate, 110, 110)
         self.assertIsNone(gate.status(now_s=0.151))
+
+    def test_short_blink_preserves_fixation_but_holds_stimuli_and_rewards(self):
+        gate = self.make_gate(blink_tolerance_s=0.3)
+        policy = SustainedFixationReward(gate, fixation_reward_interval=0.1)
+        self.feed(gate, 0, 110)
+        self.assertEqual(policy.poll(now_s=0.11), 'acquired')
+        self.assertTrue(policy.take_reward(now_s=0.11))
+        for ms in range(120, 321, 10):
+            self.feed(gate, ms, ms, valid=False, reason='blink')
+            self.assertEqual(policy.poll(now_s=ms / 1000), 'blinking')
+            self.assertTrue(policy.active)
+            self.assertFalse(policy.presentation_ready)
+            self.assertFalse(policy.take_reward(now_s=ms / 1000))
+        self.feed(gate, 330, 330)
+        self.assertEqual(policy.poll(now_s=0.33), 'active')
+        self.assertFalse(policy.blinking)
+        self.assertTrue(policy.presentation_ready)
+        self.assertTrue(policy.take_reward(now_s=0.33))
+        self.assertFalse(policy.take_reward(now_s=0.33))
+        self.assertAlmostEqual(policy.next_reward_s, 0.43)
+
+    def test_blink_limit_cannot_be_extended_or_erased_before_poll(self):
+        for poll_during_blink in (False, True):
+            with self.subTest(poll_during_blink=poll_during_blink):
+                gate = self.make_gate(blink_tolerance_s=0.3)
+                self.feed(gate, 0, 110)
+                self.assertEqual(gate.status(now_s=0.11), 1)
+                for ms in range(120, 421, 10):
+                    self.feed(gate, ms, ms, valid=False, reason='blink')
+                    if poll_during_blink:
+                        self.assertIs(gate.status(now_s=ms / 1000), FIXATION_BLINK)
+                self.feed(gate, 430, 430)
+                self.assertIsNone(gate.status(now_s=0.43))
+
+    def test_blink_allowance_does_not_hide_other_losses_or_stale_samples(self):
+        for fault in ('outside', 'lost', 'stale', 'uart_error', 'service_restarted', 'gap', 'duplicate'):
+            with self.subTest(fault=fault):
+                gate = self.make_gate(blink_tolerance_s=0.3)
+                self.feed(gate, 0, 110)
+                self.assertEqual(gate.status(now_s=0.11), 1)
+                self.feed(gate, 120, 120, valid=False, reason='blink')
+                self.assertIs(gate.status(now_s=0.12), FIXATION_BLINK)
+                if fault == 'outside':
+                    self.feed(gate, 130, 130, position=(0.1, 0))
+                elif fault == 'gap':
+                    self.feed(gate, 170, 170)
+                elif fault == 'duplicate':
+                    self.feed(gate, 120, 120, valid=False, reason='blink')
+                    self.assertIsNone(gate.status(now_s=0.161))
+                else:
+                    self.feed(gate, 130, 130, valid=False, reason=fault)
+                self.feed(gate, 180, 300)
+                self.assertIsNone(gate.status(now_s=0.3))
+
+    def test_blink_expires_at_deadline_even_with_busy_acquisition(self):
+        for busy in (False, True):
+            with self.subTest(busy=busy):
+                gate = self.make_gate(blink_tolerance_s=0.3)
+                self.feed(gate, 0, 110)
+                self.assertEqual(gate.status(now_s=0.11), 1)
+                self.feed(gate, 120, 410, valid=False, reason='blink')
+                self.assertIs(gate.status(now_s=0.41), FIXATION_BLINK)
+                if busy:
+                    with gate._lock:
+                        self.assertIsNone(gate.status(now_s=0.421))
+                else:
+                    self.assertIsNone(gate.status(now_s=0.421))
+                    self.assertAlmostEqual(gate.break_perf_s, 0.42)
+
+    def test_blink_during_acquisition_still_requires_valid_dwell(self):
+        for sustained in (False, True):
+            with self.subTest(sustained=sustained):
+                gate = self.make_gate(sustained, blink_tolerance_s=0.3)
+                self.feed(gate, 0, 90)
+                self.feed(gate, 100, 200, valid=False, reason='blink')
+                self.assertIsNone(gate.status(now_s=0.2))
+                self.feed(gate, 210, 290)
+                self.assertIsNone(gate.status(now_s=0.29))
+                self.feed(gate, 300, 320)
+                self.assertEqual(gate.status(now_s=0.32), 1)
+
+    def test_blink_radius_edit_waits_for_gaze_and_stop_resets_blink(self):
+        gate = self.make_gate(blink_tolerance_s=0.3)
+        self.feed(gate, 0, 110)
+        self.assertEqual(gate.status(now_s=0.11), 1)
+        self.feed(gate, 120, 120, valid=False, reason='blink')
+        self.assertIsNone(gate.try_set_window_radius(75, now_s=0.12))
+        self.assertEqual(gate.fixation_window_radius, 50)
+        self.feed(gate, 130, 130)
+        self.assertTrue(gate.try_set_window_radius(75, now_s=0.13))
+        self.assertEqual(gate.status(now_s=0.13), 1)
+        self.feed(gate, 140, 140, valid=False, reason='blink')
+        gate.stop()
+        gate.start([(0, 0)], screen_size=(1000, 600), onset_perf_s=1)
+        self.feed(gate, 1000, 1110)
+        self.assertEqual(gate.status(now_s=1.11), 1)
+
+    def test_invalid_blink_tolerances_are_rejected(self):
+        for value in (-1, float('inf'), float('nan'), None, True, 'bad'):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, 'blink_tolerance_s'):
+                self.make_gate(blink_tolerance_s=value)
+
+    def test_blink_allowance_is_disabled_for_default_gates(self):
+        gate = self.make_gate()
+        self.feed(gate, 0, 110)
+        self.assertEqual(gate.status(now_s=0.11), 1)
+        self.feed(gate, 120, 120, valid=False, reason='blink')
+        self.assertIsNone(gate.status(now_s=0.12))
 
     def test_reward_at_registration_then_jitter_and_fresh_acquisition_after_timeout(self):
         gate = self.make_gate()
@@ -344,6 +454,21 @@ class RSVPSequenceTests(unittest.TestCase):
         self.assertEqual(sequence.trial_num, 0)
         sequence.behavior.writerow.assert_not_called()
 
+    def test_interruption_while_onset_waits_for_blink_creates_no_trial(self):
+        clock = FakeClock()
+        win = Display(clock)
+        sequence = RSVPSequence(win=win, fps=60, duration=0.1, iti=0.1, n=2,
+            draw=Mock(), poll=lambda: clock.seconds() >= 10.15, onset_ready=lambda: False,
+            logger=Mock(), behavior_logger=Mock())
+        with patch('time.perf_counter', side_effect=clock.seconds), \
+             patch('time.perf_counter_ns', side_effect=lambda: clock.ns), \
+             patch('time.sleep', side_effect=clock.sleep):
+            self.assertEqual(sequence.present({}, target=10.1), (False, None))
+        self.assertGreaterEqual(clock.seconds(), 10.15)
+        self.assertEqual(win.flips, [])
+        self.assertEqual(sequence.trial_num, 0)
+        sequence.behavior.writerow.assert_not_called()
+
     def test_touch_delivered_during_offset_flip_is_not_completed(self):
         clock = FakeClock()
         win = Display(clock)
@@ -441,7 +566,7 @@ def load_rsvp():
 class RSVPTaskTests(unittest.TestCase):
     def exercise(self, *, interruption=None, network=False, eye_tracking_enabled=True, config_updates=None,
                  with_preview=False, live_edits=None, edit_phase="stimulus", manual_source=None,
-                 gaze_delay_s=None, gaze_break_phase=None, gaze_position=(0, 0)):
+                 gaze_delay_s=None, gaze_break_phase=None, gaze_position=(0, 0), gaze_blinks=()):
         task = load_rsvp()
         clock = FakeClock()
         win = Display(clock)
@@ -498,6 +623,7 @@ class RSVPTaskTests(unittest.TestCase):
         next_sample_ns = clock.ns
         observed = None
         gaze_break_sent = False
+        self.last_gaze_samples = []
         def feed_delayed_gaze():
             nonlocal next_sample_ns, gaze_break_sent
             self.assertLess(clock.ns - win.anchor_ns, 30_000_000_000, 'RSVP failed to complete')
@@ -508,10 +634,16 @@ class RSVPTaskTests(unittest.TestCase):
                     break_ns = stimulus_onsets[0] + (450_000_000 if gaze_break_phase == 'stimulus' else 550_000_000)
                     lose_fixation = next_sample_ns >= break_ns
                     gaze_break_sent = lose_fixation
+                blinking = bool(stimulus_onsets) and any(
+                    onset <= (next_sample_ns - stimulus_onsets[0]) / 1e9 < offset
+                    for onset, offset in gaze_blinks
+                )
+                reason = 'lost' if lose_fixation else 'blink' if blinking else None
+                self.last_gaze_samples.append((next_sample_ns, clock.ns, reason))
                 observed(EyeTrackerState(
                     timestamp_perf_s=next_sample_ns / 1e9, frame_sequence=next_sample_ns // 10_000_000,
-                    camera_time_ns=next_sample_ns, valid=not lose_fixation,
-                    rejection_reason='blink' if lose_fixation else None,
+                    camera_time_ns=next_sample_ns, valid=reason is None,
+                    rejection_reason=reason,
                     x_smooth_px=gaze_position[0], y_smooth_px=gaze_position[1],
                 ))
                 next_sample_ns += 10_000_000
@@ -522,11 +654,13 @@ class RSVPTaskTests(unittest.TestCase):
                 start = gate.start
                 def start_and_record(*args, **options):
                     starts.append(options['onset_perf_s'])
-                    self.assertLessEqual(len(starts), 2 if gaze_break_phase else 1,
+                    self.assertLessEqual(len(starts), 2 if gaze_break_phase or gaze_blinks else 1,
                                          'Centered gaze caused an unexpected reacquisition dot')
                     gate.onset = options['onset_perf_s']
                     start(*args, **options)
                 gate.start = start_and_record
+            else:
+                gate.blink_tolerance_s = kwargs['blink_tolerance_s']
             return gate
         def mouse_poll():
             nonlocal fired
@@ -668,6 +802,65 @@ class RSVPTaskTests(unittest.TestCase):
                      and e['event'] in ('option_1_on', 'option_1_off')]
             self.assertEqual(flips[1] - flips[0], 100_000_000)
 
+    def test_short_blinks_delay_only_the_next_stimulus_until_gaze_returns(self):
+        for blink in ((0.05, 0.08), (0.05, 0.25), (0.15, 0.35), (0.16, 0.35)):
+            with self.subTest(blink=blink):
+                rows, events, starts, _, pump, win = self.exercise(
+                    gaze_delay_s=0.02, gaze_blinks=(blink,),
+                    config_updates={'n': 8, 'automatic_recalibration': True},
+                )
+                self.assertEqual(len(starts), 1)
+                self.assertEqual([row['completed'] for row in rows], ['1'] * 8)
+                self.assertEqual(sum(e['event'] == 'fixation_accepted' for e in events), 1)
+                self.assertEqual(self.last_gate.recalibration.update_count, 1)
+                self.assertFalse(any(e['event'] in ('timeout_interval', 'fixation_broken') for e in events))
+                samples = self.last_gaze_samples
+                blink_indices = [i for i, (_, _, reason) in enumerate(samples) if reason == 'blink']
+                blink_observed = samples[blink_indices[0]][1]
+                clear_observed = samples[blink_indices[-1] + 1][1]
+                onsets = [ns for ns, scene in zip(win.flips, win.scenes) if scene]
+                earliest = max(onsets[0] + 200_000_000, clear_observed)
+                self.assertGreaterEqual(onsets[1], earliest)
+                self.assertLess(onsets[1] - earliest, 1e9 / 60 + 2_000_000)
+                self.assertFalse(any(blink_observed <= round(at * 1e9) < clear_observed
+                                     for at in pump.request_times))
+                for trial in range(1, 9):
+                    flips = [int(e['task_time_ns']) for e in events if e['trial_num'] == str(trial)
+                             and e['event'] in ('option_1_on', 'option_1_off')]
+                    self.assertEqual(flips[1] - flips[0], 100_000_000)
+                self.assertTrue(all(row['main_display_transition_misses'] == '0' for row in rows))
+                self.assertTrue(all(b - a == 200_000_000 for a, b in zip(onsets[1:], onsets[2:])))
+
+    def test_long_blink_times_out_while_next_stimulus_is_waiting(self):
+        rows, events, starts, _, _, _ = self.exercise(
+            gaze_delay_s=0.02, gaze_blinks=((0.15, 0.65),), config_updates={'n': 8},
+        )
+        self.assertEqual(len(starts), 2)
+        self.assertEqual([row['completed'] for row in rows], ['1'] * 8)
+        self.assertEqual(sum(e['event'] == 'fixation_broken' for e in events), 1)
+        self.assertEqual(sum(e['event'] == 'timeout_interval' for e in events), 1)
+        self.assertEqual(sum(e['event'] == 'fixation_accepted' for e in events), 2)
+        timeout = next(e for e in events if e['event'] == 'timeout_interval')
+        first = next(e for e in events if e['event'] == 'option_1_on')
+        elapsed = int(timeout['task_time_ns']) - int(first['task_time_ns'])
+        self.assertGreaterEqual(elapsed, 450_000_000)
+        self.assertLess(elapsed, 500_000_000)
+        second_on = [e for e in events if e['event'] == 'option_1_on'][1]
+        second_dot = [e for e in events if e['event'] == 'option_1_dot'][1]
+        self.assertGreater(int(second_on['task_time_ns']), int(second_dot['task_time_ns']))
+
+    def test_zero_blink_tolerance_restores_immediate_loss(self):
+        rows, events, starts, _, _, _ = self.exercise(
+            gaze_delay_s=0.02, gaze_blinks=((0.15, 0.35),),
+            config_updates={'n': 8, 'fixation_blink_tolerance_s': 0},
+        )
+        self.assertEqual(len(starts), 2)
+        self.assertEqual([row['completed'] for row in rows], ['1'] * 8)
+        self.assertEqual(sum(e['event'] == 'fixation_broken' for e in events), 1)
+        first = next(e for e in events if e['event'] == 'option_1_on')
+        timeout = next(e for e in events if e['event'] == 'timeout_interval')
+        self.assertLess(int(timeout['task_time_ns']) - int(first['task_time_ns']), 200_000_000)
+
     def test_recalibration_config_corrects_once_per_accepted_acquisition(self):
         for interruption in (None, 'grey'):
             with self.subTest(interruption=interruption):
@@ -726,7 +919,7 @@ class RSVPTaskTests(unittest.TestCase):
             eye_tracking_enabled=False, network=True,
             # These inactive gaze/cue settings must neither be needed nor used.
             config_updates=dict(fixation_criteria_s=None, fixation_window_radius=None,
-                                broken_fixation_timeout=-1, dot_size=None),
+                                broken_fixation_timeout=-1, fixation_blink_tolerance_s=None, dot_size=None),
         )
         self.assertTrue(win.scenes[0])
         self.assertEqual(win.flips[0] - win.anchor_ns, round(1e9 / 60))
@@ -841,6 +1034,7 @@ class RSVPTaskTests(unittest.TestCase):
         self.assertEqual(settings['stimuli']['sampling'], 'uniform_base_pairs_and_luminance_with_replacement')
         self.assertTrue(settings['stimuli']['colors_tsv'].endswith('/colors'))
         self.assertEqual(settings['gate']['fixation_criteria_s'], 0.1)
+        self.assertEqual(settings['gate']['fixation_blink_tolerance_s'], 0.3)
         self.assertEqual(settings['gate']['max_sample_age_s'], EyeTrackingSettings().uart.max_sample_age_s)
         self.assertEqual(settings['presentation']['duration_s'], 0.1)
         self.assertEqual(settings['reward']['fixation_reward_jitter'], 0.05)

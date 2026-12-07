@@ -65,7 +65,7 @@
   "stroke_color": [0, 0, 0],
   "stroke_linejoin": "round",
   "stroke_linecap": "round",
-  "image_size": [210, 210],
+  "image_size": [180, 180],
   "display_margin": [200, 200, 600, 400], 
 
   "initiation_cue_center_position": [400, -650],
@@ -88,7 +88,7 @@
   "num_afc": 2,
   "choice_time": 2.0,
   "isi": 0.15,
-  "choice_delay": 0.066,
+  "choice_delay": 0.1,
   "fixed_positions": false,
   "sequential": true,
   "is_memory": true,

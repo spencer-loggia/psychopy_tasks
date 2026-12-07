@@ -9,8 +9,8 @@
   "block_context_symbol": "B",
 
   "pump_delay_time": 0.0,
-  "pump_pulse_time_seconds": 0.04,
-  "timeout_duration_seconds": 2.0,
+  "pump_pulse_time_seconds": 0.03,
+  "timeout_duration_seconds": 3.0,
 
 
   "daq": {
@@ -33,16 +33,16 @@
   "stroke_color": [0, 0, 0],
   "stroke_linejoin": "round",
   "stroke_linecap": "round",
-  "image_size": [210, 210],
+  "image_size": [180, 180],
   "dot_size": 40,
   "dot_color": [50, 50, 50],
   "init_dot_color": [50, 50, 50],
 
   "fixation_window_radius": 300,
   "fixation_criteria_s": 0.2,
-  "fixation_reward_interval": 1.50,
-  "fixation_reward_jitter": 0.50,
-  "broken_fixation_timeout": 2.0,
+  "fixation_reward_interval": 1.0,
+  "fixation_reward_jitter": 0.25,
+  "broken_fixation_timeout": 3.0,
   "automatic_recalibration": true,
   
   "iti": 0.1,

@@ -52,6 +52,16 @@
       "event_type": "frame_flip",
       "description": "The self-initiation onset cue became visible."
     },
+    "onset_cue_pressed": {
+      "code": 128,
+      "event_type": "frame_flip",
+      "description": "The self-initiation cue's pressed feedback became visible on the main display."
+    },
+    "onset_cue_reset": {
+      "code": 129,
+      "event_type": "frame_flip",
+      "description": "The unpressed self-initiation cue reappeared after an unsuccessful acquisition hold."
+    },
     "grey_inter_trial_interval": {
       "code": 109,
       "event_type": "frame_flip",
@@ -369,6 +379,8 @@
       "block_context_off"
     ],
     "active_foraging": [
+      "onset_cue_pressed",
+      "onset_cue_reset",
       "choice_delay_start",
       "fixation_accepted",
       "saccade_timeout",

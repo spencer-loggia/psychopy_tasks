@@ -840,6 +840,29 @@ class ActiveForagingFixationTests(unittest.TestCase):
         self.assertNotIn("options_dot", [event["event"] for event in events])
         self.assertNotIn("choice_start", [event["event"] for event in events])
 
+    def test_initiation_feedback_logs_actual_pressed_and_reset_flips(self):
+        def setup(clock, window, mouse):
+            mouse.getPressed.side_effect = lambda **kw: (
+                (bool(window.flips and clock.ns < window.anchor_ns + 40_000_000), False, False),
+                (0, 0, 0),
+            )
+        _, events, _, _, window, _ = self.present(
+            hold_cue=True, require_hold=False, hold_cue_to_init_time_s=1,
+            setup_mouse=setup, stop_after_s=.6, sequential=False, memory=False, gated=False,
+        )
+        touch = next(event for event in events if event["event"] == "cue_touch")
+        pressed = next(event for event in events if event["event"] == "onset_cue_pressed")
+        reset = next(event for event in events if event["event"] == "onset_cue_reset")
+        self.assertGreater(pressed["timestamp_perf_ns"], touch["timestamp_perf_ns"])
+        self.assertGreater(reset["timestamp_perf_ns"], pressed["timestamp_perf_ns"])
+        for event in (pressed, reset):
+            self.assertIn(event["timestamp_perf_ns"], window.flips)
+            self.assertLessEqual(event["requested_timestamp_perf_ns"], event["timestamp_perf_ns"])
+        definitions, _ = load_task_event_definitions("active_foraging")
+        for name, code in (("onset_cue_pressed", 128), ("onset_cue_reset", 129)):
+            self.assertEqual(definitions[name].code, code)
+            self.assertEqual(definitions[name].default_type, "frame_flip")
+
     def test_choice_waits_after_100_ms_but_allows_200_ms_dropout_and_rejects_longer_break(self):
         for profile in ("active_foraging", "match2cue"):
             for release_length in (.15, .2, .22):

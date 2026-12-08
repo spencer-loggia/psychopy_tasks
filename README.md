@@ -6,6 +6,7 @@ Repository layout
 - `task/`: runnable tasks, including `active_foraging.py`, `match2cue.py`, `afc_csc1.py`, `afc_trial_sequence.py`, standalone image/video stimulus tasks, and hardware setup utilities.
 - `task/trainings/`: behavior-shaping tasks (touch-and-hold, and future action/fixation training) whose sessions are not experimental data.
 - `config_files/`: deployment configurations.
+- `reconstruction/`: [subject-display video reconstruction](reconstruction/README.md) for active-foraging and RSVP block logs.
 - `test_configs/` and `tests/`: development configurations and automated tests.
 
 Live reward and fixation controls

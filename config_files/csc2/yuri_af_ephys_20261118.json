@@ -9,9 +9,9 @@
   "block_context_symbol": "A",
 
   "freq_space_tsv": {
-    "Test": "./task/resources/csc2/freq_space_TY.csv",
-    "Yuri": "./task/resources/csc2/freq_space_TY.csv",
-    "Tina": "./task/resources/csc2/freq_space_TY.csv",
+    "Test": "./task/resources/csc2/freq_space_TY_uniform_mix_12x.csv",
+    "Yuri": "./task/resources/csc2/freq_space_TY_uniform_mix_12x.csv",
+    "Tina": "./task/resources/csc2/freq_space_TY_uniform_mix_12x.csv",
     "Buzz": "./task/resources/csc2/freq_space_SB.csv",
     "Sally": "./task/resources/csc2/freq_space_SB.csv"
   },
@@ -88,7 +88,7 @@
   "num_afc": 2,
   "choice_time": 2.0,
   "isi": 0.15,
-  "choice_delay": 0.1,
+  "choice_delay": 0.15,
   "fixed_positions": false,
   "sequential": true,
   "is_memory": true,

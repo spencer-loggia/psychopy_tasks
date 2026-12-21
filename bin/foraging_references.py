@@ -1,0 +1,166 @@
+"""Active-foraging reference order and the block's record of actual exposures."""
+from __future__ import annotations
+
+import csv
+import hashlib
+import io
+import json
+from operator import itemgetter
+from pathlib import Path
+import random
+
+from bin.afc_stimuli import validate_luminance_levels
+from bin.config import resolve_subject_mapped_value
+from bin.foraging_frequency import frequency_correction
+from bin.reference_order import (
+    ReferenceOrder, finish_order, plan_order, reference_probability, select_history,
+)
+from bin.stimulus_files import load_color_palette, load_shape_definitions
+
+
+STATE_KEY = "active_foraging_reference"
+EXPOSURE_PREFIX = "reference_option "
+_FIELDS = ("set_id", "shape_index", "color_index")
+_identity = itemgetter(*_FIELDS)
+
+
+def reference_luminance_levels(
+    reference: dict, n_lum_levels: int, *, default_levels: tuple[int, ...] | None = None,
+) -> tuple[int, ...]:
+    """Resolve the palette indices available to reference options."""
+    if n_lum_levels <= 0:
+        raise ValueError("n_lum_levels must be positive for active foraging")
+    if "luminance_levels" not in reference:
+        return tuple(range(n_lum_levels)) if default_levels is None else default_levels
+    return validate_luminance_levels(reference["luminance_levels"], n_lum_levels, field="reference.luminance_levels")
+
+
+def validate_rows(rows, *, n_shapes, n_colors):
+    if not isinstance(rows, list) or not rows:
+        raise ValueError("Reference stimuli must be a non-empty list")
+    for index, row in enumerate(rows):
+        if (not isinstance(row, dict) or not isinstance(row.get("set_id"), str)
+                or not row["set_id"].strip()):
+            raise ValueError(f"Missing set_id for reference {index}")
+        for field, size in (("shape_index", n_shapes), ("color_index", n_colors)):
+            value = row.get(field)
+            if type(value) is not int or value < 0 or (size is not None and value >= size):
+                raise ValueError(f"Invalid zero-based {field} for reference {index}: {value!r}")
+
+
+def _load_rows(data: bytes, path: Path, *, n_shapes, n_colors) -> list[dict]:
+    rows = []
+    with io.StringIO(data.decode("utf-8-sig"), newline="") as stream:
+        reader = csv.DictReader(stream)
+        if not reader.fieldnames or not set(_FIELDS).issubset(reader.fieldnames):
+            raise ValueError(f"{path} must include columns {', '.join(_FIELDS)}")
+        for row in reader:
+            try:
+                rows.append(dict(set_id=(row["set_id"] or "").strip(),
+                                 shape_index=int(row["shape_index"]),
+                                 color_index=int(row["color_index"])))
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"Invalid reference indices in {path}, line {reader.line_num}") from exc
+    validate_rows(rows, n_shapes=n_shapes, n_colors=n_colors)
+    return rows
+
+
+def plan_references(config: dict, state: dict | None, working_dir: Path, *, block_num=1) -> dict | None:
+    """Save the starting order. The number of references is unknown until block end."""
+    reference = config.get("reference")
+    ref_prob = reference_probability(reference)
+    if not ref_prob:
+        return None
+    n_lum_levels = config.get("n_lum_levels")
+    n_lum_levels = 1 if n_lum_levels is None else int(n_lum_levels)
+    if config.get("use_luminance_levels") is not None:
+        validate_luminance_levels(config["use_luminance_levels"], n_lum_levels, field="use_luminance_levels")
+    reference_luminance_levels(reference, n_lum_levels)
+    definition = reference.get("definition")
+    if not isinstance(definition, str) or not definition.strip():
+        raise ValueError("reference.definition must be a CSV path")
+    path = working_dir / definition
+    data = path.read_bytes()
+    definition_id = hashlib.sha256(data).hexdigest()
+    n_shapes, n_colors = config.get("n_shapes"), config.get("n_colors")
+    if n_shapes is None:
+        n_shapes = len(load_shape_definitions(working_dir / config["shapes_tsv"]))
+    if n_colors is None:
+        colors = load_color_palette(working_dir / config["colors_tsv"])
+        n_colors = (len(colors) - 1) // n_lum_levels
+    rows = _load_rows(data, path, n_shapes=n_shapes, n_colors=n_colors)
+    progress = select_history(state, STATE_KEY, definition_id)
+    frequency_path = resolve_subject_mapped_value(
+        config["freq_space_tsv"], subject=config["subject"], field_name="freq_space_tsv",
+    )
+    # A standalone launch may use an old block config with new CLI overrides.
+    # The launcher always resumes from experiment state.
+    saved = (config.get("reference_info") or {}) if state is None else {}
+    cached = (saved or progress).get("frequency_correction")
+    correction = frequency_correction(
+        working_dir / frequency_path, rows, definition_id=definition_id,
+        n_shapes=n_shapes, n_colors=n_colors, ref_prob=ref_prob,
+        num_afc=config.get("num_afc", 4), cached=cached,
+    )
+    if not cached or cached.get("inputs", {}).get("definition_id") != definition_id:
+        saved = None
+    info = plan_order(rows, progress, identity=_identity, seed=config.get("seed"),
+                      block_num=block_num, saved=saved if saved and saved.get("permutation") else None)
+    # Only experiment state needs the full predicted distribution.
+    info["frequency_correction"] = {k: v for k, v in correction.items() if k != "expected_probabilities"}
+    if state is not None:
+        state[STATE_KEY] = {**progress, "frequency_correction": correction}
+    return info
+
+
+def finish_references(progress: dict, info: dict, message_log: Path) -> None:
+    finish_order(progress, info, message_log, identity=_identity, prefix=EXPOSURE_PREFIX)
+
+
+class ReferenceSchedule:
+    """Make one independent first-option decision per decoded trial attempt."""
+
+    def __init__(self, info: dict, *, ref_prob: float, shape_ids, color_id_matrix, luminance_levels=None):
+        self.order = ReferenceOrder(info, _identity)
+        self.ref_prob = ref_prob
+        self.rng = random.Random(f"reference-decisions:{self.order.seed}")
+        self.shown = 0
+        levels, n_colors = color_id_matrix.shape
+        validate_rows(self.order.permutation, n_shapes=len(shape_ids), n_colors=n_colors)
+        if luminance_levels is None:
+            luminance_levels = range(levels)
+        # One randomly lit image per row per block. Reuse it across wraps so
+        # even an arbitrarily long block never rasterizes in the trial loop.
+        luminance = random.Random(f"reference-luminance:{self.order.seed}")
+        self.stimuli = {}
+        for row in self.order.permutation:
+            s, c = row["shape_index"], row["color_index"]
+            lum = luminance.choice(luminance_levels)
+            pair = int(shape_ids[s]), int(color_id_matrix[lum, c])
+            self.stimuli[_identity(row)] = pair, (s, c, lum)
+        self.pairs = [pair for pair, _ in self.stimuli.values()]
+
+    def replace_first(self, options, metadata, preloaded, images):
+        """Substitute option 1 in place, returning whether it is a reference."""
+        if self.rng.random() >= self.ref_prob:
+            return False
+        pair, target = self.stimuli[_identity(self.order.current)]
+        # Preserve distinct base pairs if a later draw is the reference.
+        for other, option in enumerate(metadata[1:], 1):
+            if tuple(option[:2]) == target[:2]:
+                options[other], metadata[other] = options[0], metadata[0]
+                break
+        options[0], metadata[0] = pair, target
+        preloaded[pair] = images[pair]
+        return True
+
+    def record_reveal(self, *, trial_num, timestamp_perf_ns, reward_level, message_logger):
+        row = self.order.current
+        _, (_, _, lum) = self.stimuli[_identity(row)]
+        exposure = dict(row, ref_index=self.shown, trial_num=trial_num, option_num=1,
+                        lum_index=lum, reward_level=reward_level)
+        message_logger.log("INFO", EXPOSURE_PREFIX + json.dumps(exposure),
+                           timestamp_perf_ns=timestamp_perf_ns)
+        self.shown += 1
+        self.order.advance()
+        return row["set_id"]

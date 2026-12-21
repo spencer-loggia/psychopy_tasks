@@ -1,8 +1,8 @@
 {
   "config_name": "play_video",
-  "video_files": [
-    "/mnt/data/stim_videos/preproc/monkey_kingdom.mp4"
-  ],
+  "video_files": {
+    "monkey_kingdom": "/mnt/data/stim_videos/preproc/monkey_kingdom.mp4"
+},
   "clip_duration_seconds": 80.0,
   "seek_timeout_seconds": 30.0,
   "num_clips": 1,
@@ -26,5 +26,12 @@
     "height": 20,
     "interval_mean_seconds": 1.0,
     "interval_variance_seconds": 0.2
+  },
+  "reference": {
+    "ref_prob": 0.5,
+    "clips": [
+      ["mk_1", "monkey_kingdom", 600],
+      ["mk_2", "monkey_kingdom", 2800]
+    ]
   }
 }

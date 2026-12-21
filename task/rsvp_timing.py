@@ -13,6 +13,7 @@ from bin.logger import option_position_columns, option_position_values
 BEHAVIOR_FIELDS = [
     "trial_num", "pump_pulse_time", "fixation_window_radius", "fixation_reward_interval",
     "shape_0", "color_0", "lum_0", "shape_id_0", "color_id_0",
+    "is_re_presentation", "re_presentation_index",
     *option_position_columns(0), "completed", "completed_trials", "outcome",
     "main_display_transition_count", "main_display_transition_misses",
     "main_display_max_transition_error_s",
@@ -29,7 +30,7 @@ class RSVPSequence:
 
     def __init__(self, *, win, fps, duration, iti, n, draw, poll, logger,
                  behavior_logger, message_logger=None, show_preview=lambda *args: None,
-                 on_interrupted_clear=None, onset_ready=None):
+                 on_interrupted_clear=None, onset_ready=None, fixation_gate=None):
         self.win = win
         self.duration = plan_frame_duration(duration, fps, minimum_frames=1)
         self.iti = plan_frame_duration(iti, fps, minimum_frames=1 if iti > 0 else 0)
@@ -41,6 +42,7 @@ class RSVPSequence:
         self.messages = message_logger
         self.on_interrupted_clear = on_interrupted_clear
         self.onset_ready = onset_ready
+        self.fixation_gate = fixation_gate
         self.preview = show_preview
         self.scheduler = FrameTransitionScheduler(1 / fps)
         self.trial_num = 0
@@ -79,6 +81,26 @@ class RSVPSequence:
             )
         return timing
 
+    def _poll_offset(self, offset):
+        """Catch delayed camera samples within the existing grey interval.
+
+        Keep polling controls, gaze and rewards, reserving two frames for the
+        next draw. The next deadline stays anchored to the actual offset.
+        """
+        gate = self.fixation_gate
+        if gate is None or gate.last_sample_perf_s is None:
+            return self.poll()
+        deadline = offset + self.iti.scheduled_s - 2 * self.scheduler.frame_duration_s
+        interrupted = False
+
+        def confirmed():
+            nonlocal interrupted
+            interrupted = self.poll()
+            return interrupted or gate.last_sample_perf_s >= offset
+
+        wait_until(deadline, poll_callback=confirmed, poll_interval_s=AFC_INPUT_POLL_INTERVAL_S)
+        return interrupted
+
     def present(self, item, *, target=None):
         """Return (completed, grey flip); log interrupted attempts as well."""
         if self.poll():
@@ -110,7 +132,7 @@ class RSVPSequence:
             "option_1_off", target=onset.actual_perf_s + self.duration.scheduled_s,
         )
         completed = offset is not None
-        if completed and self.poll():
+        if completed and self._poll_offset(offset.actual_perf_s):
             # Buffered touches or camera samples may arrive during a blocking
             # swap. Use their event time to decide whether the full stimulus
             # completed before the interruption, rather than the poll time.
@@ -120,7 +142,15 @@ class RSVPSequence:
             # the very next achievable refresh, without waiting out duration.
             offset = self.flip("option_1_off")
         if completed:
-            self.completed_trials += 1
+            # Tolerate a blink for the fixation bout, never for a visual
+            # exposure. Keep both scheduled flips and the full grey gap.
+            if self.fixation_gate is not None and self.fixation_gate.blink_overlaps(
+                onset.actual_perf_s, offset.actual_perf_s
+            ):
+                item["outcome"] = "blink"
+                completed = False
+            else:
+                self.completed_trials += 1
             self.logger.log_event(
                 trial_num=self.current_trial, event="inter_trial_interval", event_type="lifecycle",
                 timestamp_perf_ns=offset.actual_perf_ns, requested_duration=self.iti.requested_s,

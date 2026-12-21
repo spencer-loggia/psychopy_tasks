@@ -492,24 +492,26 @@ class TouchAndHoldTaskTests(unittest.TestCase):
 
     def test_launcher_config_and_cue_settings_match_reference(self):
         launcher = json.loads((ROOT / "config_files/interface/rpi_launch_config.json").read_text())
-        entry = launcher["tasks"]["trainings"]["touch_and_hold"]
-        self.assertTrue((ROOT / entry["launch"]).is_file())
-        cfg = json.loads((ROOT / entry["config"]).read_text())
-        reference = json.loads((ROOT / "config_files/csc2/yuri_headfix_train_noseq_nomem_20260930.json").read_text())
-        for key in ("colors_tsv", "initiation_cue_center_position", "initiation_cue_style", "init_dot_color", "eye_tracking"):
-            self.assertEqual(cfg[key], reference[key])
-        cfg["duration"] = None
-        cfg["eye_tracking"] = {"enabled": False}
-        cfg["screens"] = {"main": 0, "experimenter": 1}
-        cfg["daq"] = {"address": 2, "module_name": "fake.DAQC2plate"}
-        with patch.object(sys, "argv", ["touch_and_hold", "--config", entry["config"]]), patch.object(
-            task, "load_config", return_value=cfg,
-        ), patch.object(task, "run_task", return_value="done") as run:
-            self.assertEqual(task.main(), 0)
-        self.assertIsNone(run.call_args.kwargs["duration"])
-        self.assertTrue(run.call_args.kwargs["end_on_release"])
-        self.assertEqual(run.call_args.kwargs["daq_address"], 2)
-        self.assertEqual(run.call_args.kwargs["daq_module_name"], "fake.DAQC2plate")
+        for name, end_on_release in (("touch_and_hold", False), ("touch_and_hold_end_on_release", True)):
+            with self.subTest(name=name):
+                entry = launcher["tasks"]["trainings"][name]
+                self.assertTrue((ROOT / entry["launch"]).is_file())
+                cfg = json.loads((ROOT / entry["config"]).read_text())
+                reference = json.loads((ROOT / "config_files/csc2/af_classic_eyetrack_20261106.json").read_text())
+                for key in ("colors_tsv", "initiation_cue_center_position", "initiation_cue_style", "init_dot_color", "eye_tracking"):
+                    self.assertEqual(cfg[key], reference[key])
+                cfg["duration"] = None
+                cfg["eye_tracking"] = {"enabled": False}
+                cfg["screens"] = {"main": 0, "experimenter": 1}
+                cfg["daq"] = {"address": 2, "module_name": "fake.DAQC2plate"}
+                with patch.object(sys, "argv", ["touch_and_hold", "--config", entry["config"]]), patch.object(
+                    task, "load_config", return_value=cfg,
+                ), patch.object(task, "run_task", return_value="done") as run:
+                    self.assertEqual(task.main(), 0)
+                self.assertIsNone(run.call_args.kwargs["duration"])
+                self.assertIs(run.call_args.kwargs["end_on_release"], end_on_release)
+                self.assertEqual(run.call_args.kwargs["daq_address"], 2)
+                self.assertEqual(run.call_args.kwargs["daq_module_name"], "fake.DAQC2plate")
 
 
 if __name__ == "__main__":

@@ -5,14 +5,18 @@ import ast
 import importlib.util
 import io
 import json
+import math
 from pathlib import Path
+import random
 import sys
 import tempfile
 import types
 import unittest
 from unittest.mock import Mock, patch
 
-import bin
+# Preserve the package's affinity module across the temporary sys.modules
+# patches below. Python 3.10 otherwise retains a stale bin.affinity attribute.
+import bin.affinity
 import numpy as np
 from bin.config import validate_config
 from bin.config_snapshot import build_task_config_snapshot
@@ -107,6 +111,8 @@ class ActiveForagingTaskTests(unittest.TestCase):
             ({}, [], None), ({"choice_delay": None}, [], None),
             ({"choice_delay": 0}, [], 0), ({"choice_delay": 0.066}, [], 0.066),
             ({"choice_delay": 0.066}, ["--choice_delay", "0.15"], 0.15),
+            ({"choice_delay": [0.15, 0.3, 0.45]}, [], [0.15, 0.3, 0.45]),
+            ({}, ["--choice_delay", "0", "0.15"], [0, 0.15]),
         ):
             with self.subTest(configured=configured, cli=cli):
                 task = load_task()
@@ -123,12 +129,13 @@ class ActiveForagingTaskTests(unittest.TestCase):
                 self.assertEqual(snapshot.get("choice_delay"), configured.get("choice_delay"))
 
     def test_choice_delay_rejects_invalid_config(self):
-        for value in (-0.01, float("nan"), float("inf"), True, "0.066", [], {}):
+        for value in (-0.01, float("nan"), float("inf"), True, "0.066", [], {},
+                      [None], [0, False], [0, -1], [float("nan")], [[0.1]]):
             with self.subTest(value=value), self.assertRaisesRegex(ValueError, "choice_delay"):
                 validate_config({"choice_delay": value})
 
     def test_choice_delay_reaches_presenter(self):
-        for delay in (None, 0.0, 0.066):
+        for delay in (None, 0.0, 0.066, [0.15, 0.3, 0.45]):
             with self.subTest(delay=delay), tempfile.TemporaryDirectory() as tmp:
                 self._exercise_task(Path(tmp), True, True, placement_options={"choice_delay": delay})
 
@@ -373,6 +380,11 @@ class ActiveForagingTaskTests(unittest.TestCase):
             widths[2:] = [0.4] * 4
         reward_durations = [0.2 + 2 * width + (width if gap is None else gap) for width in widths]
         placement_options = placement_options or {}
+        if change_fixation:
+            placement_options.setdefault("stim_range_radius", 200)
+        delay = placement_options.get("choice_delay") or 0.0
+        rng = random.Random("choice-delay:4")
+        delays = [rng.choice(delay) if isinstance(delay, list) else delay for _ in widths]
         clock = FakeClock()
         utils = task.utils
         utils.split_background_from_palette.return_value = (128, 128, 128), {1: (255, 0, 0)}
@@ -402,7 +414,8 @@ class ActiveForagingTaskTests(unittest.TestCase):
 
         def present(**kwargs):
             position_trials.append(kwargs["positions"])
-            self.assertEqual(kwargs["choice_delay"], placement_options.get("choice_delay") or 0.0)
+            self.assertEqual(kwargs["choice_delay"], delays[kwargs["trial_num"] - 1])
+            self.assertIsNone(kwargs["fix"])
             self.assertIs(kwargs["require_saccade_to_all_options"],
                           placement_options.get("require_saccade_to_all_options", True))
             if tone_enabled:
@@ -418,6 +431,8 @@ class ActiveForagingTaskTests(unittest.TestCase):
             if change_fixation:
                 gate = kwargs["dot_fixation_gate"]
                 if kwargs["trial_num"] == 2:
+                    with self.assertRaisesRegex(ValueError, "Cannot fit options"):
+                        control.settings.request("fixation_window_radius", 1000)
                     control.settings.request("fixation_window_radius", 225)
                 radius = 150 if kwargs["trial_num"] <= 2 else 225
                 self.assertEqual(gate.fixation_window_radius, radius)
@@ -483,7 +498,7 @@ class ActiveForagingTaskTests(unittest.TestCase):
                 init_dot_color=None, dot_size=10, dot_color=(128, 128, 128),
                 output_dir=str(root / "logs"), subject="Test", image_size=image_size, seed=4,
                 freq_space_tsv={"Test": str(frequency)}, reward_space_tsv={"Test": str(rewards)},
-                sequential=sequential, is_memory=memory, self_initiation=True, fixation_size=0,
+                sequential=sequential, is_memory=memory, self_initiation=True, fixation_size=32,
                 pump_delay_time=0.2, pump_pulse_time_seconds=0.25, inter_pump_interval=gap,
                 timeout_duration_seconds=1.5,
                 choice_period_idicator_tone=tone_enabled,
@@ -500,6 +515,7 @@ class ActiveForagingTaskTests(unittest.TestCase):
             0.25, fixation_window_radius=150 if change_fixation else None,
         )
         prepare.assert_called_once()
+        utils.make_fixation_cross.assert_not_called()
         self.assertEqual(prepare.call_args.kwargs["placement_distribution"],
                          placement_options.get("placement_distribution", "circle"))
         self.assertEqual(utils.make_initiation_cue_stims.call_args.kwargs["size_px"], 300)
@@ -557,6 +573,8 @@ class ActiveForagingTaskTests(unittest.TestCase):
                               if row["message"].startswith("active_foraging_settings ")]
         self.assertEqual(len(block_settings), 1)
         block_settings = block_settings[0]
+        self.assertEqual(block_settings["presentation"]["fixation_size"], 0)
+        self.assertEqual(block_settings["presentation"]["choice_delay_s"], delay)
         self.assertEqual(block_settings["gate"]["wait_for_saccade_on_dot"], change_fixation)
         self.assertEqual(block_settings["gate"]["initial_fixation_window_radius_px"],
                          150 if change_fixation else None)
@@ -593,10 +611,15 @@ class ActiveForagingTaskTests(unittest.TestCase):
         with (event_path.parent / "behavior_log.tsv").open() as handle:
             behavior = list(csv.DictReader(handle, delimiter="\t"))
         for row, positions in zip(behavior, position_trials):
+            minimum = max(2 * max(image_size), float(row["fixation_window_radius"])) if change_fixation else 0
+            self.assertEqual(float(row["min_center_distance_px"]), minimum)
             for index, (x, y) in enumerate(positions):
+                for other in positions[:index]:
+                    self.assertGreater(math.dist((x, y), other), minimum)
                 self.assertAlmostEqual(float(row[f"option_{index}_x"]), x, places=8)
                 self.assertAlmostEqual(float(row[f"option_{index}_y"]), y, places=8)
         self.assertEqual([float(row["pump_pulse_time"]) for row in behavior], widths)
+        self.assertEqual([float(row["choice_delay_s"]) for row in behavior], delays)
         self.assertEqual([row["fixation_window_radius"] for row in behavior],
                          ["150.0"] * 2 + ["225.0"] * 4 if change_fixation else [""] * 6)
         self.assertEqual([row["initiation_cue_release_task_time_ns"] for row in behavior],

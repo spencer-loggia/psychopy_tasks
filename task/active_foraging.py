@@ -15,10 +15,12 @@ Config keys required/additional:
 - image_size: [W, H]
 - display_margin: full-image clearance in pixels; scalar or [left, right, top, bottom]
 - num_afc, n, duration, isi, iti, choice_time, dot_size, dot_color, init_dot_color
+- reference (optional): enabled (default false), ref_prob per attempt, definition CSV of zero-based
+  base pairs and optional zero-based luminance_levels
 - initiation_cue_center_position, initiation_cue_style, hold_before_choice,
   hold_cue_to_init_time_s
 - choice_period_idicator_tone: optional 50 ms buzzer pulse at choice onset (default false)
-- choice_delay: seconds from final stimulus offset to choice onset (null/None means zero)
+- choice_delay: seconds or a list of seconds sampled per attempt (null/None means zero)
 - pump_delay_time: delay in seconds between a rewarded choice and the first pump pulse
 - inter_pump_interval: optional delay in seconds between pump pulses; defaults to pump_pulse_time_seconds
 - The reward interval reserves the longest configured pump train for every non-timeout
@@ -61,6 +63,11 @@ from bin.afc_geometry import (
 from bin.afc_stimuli import (
     generate_sampled_trial as _generate_active_foraging_trial,
     decode_sampled_trial as _decode_trial_payload,
+    render_afc_stimuli,
+    validate_luminance_levels,
+)
+from bin.foraging_references import (
+    ReferenceSchedule, plan_references, reference_luminance_levels, reference_probability,
 )
 from bin.frame_timing import (
     DEFAULT_FLIP_SUBMISSION_LEAD_FRACTION,
@@ -78,12 +85,12 @@ from bin.touch_input import (
     AFC_INPUT_POLL_INTERVAL_S, AFC_TOUCH_ACQUIRE_WINDOW_S,
 )
 from bin.pump_control import PumpPulseControl
-from bin.logger import SessionLogBundle, option_position_columns, option_position_values
+from bin.logger import EXACT_SESSION_DIR_ENV, SessionLogBundle, option_position_columns, option_position_values
 from bin.automatic_recalibration import OffsetRecalibration, poll_manual_recalibration
 from bin.network_events import load_network_event_settings
 from bin.task_lifecycle import USER_EXIT_CODE
 import numpy as np
-from bin.config import load_config, resolve_subject_mapped_value, validate_config
+from bin.config import choice_delay_values, load_config, resolve_subject_mapped_value, validate_config
 from bin.initiation import INITIATION_CONFIG_KEYS, initiation_cue_position, resolve_initiation_config
 from bin.screen import (
     ExperimenterPreview,
@@ -109,7 +116,7 @@ INITIATION_HITBOX_SCALE = INITIATION_HITBOX_SIZE_PX / INITIATION_CUE_SIZE_PX
 
 
 def _build_behavior_fieldnames(num_afc: int) -> List[str]:
-    fieldnames = ["trial_num", "pump_pulse_time", "fixation_window_radius",
+    fieldnames = ["trial_num", "pump_pulse_time", "fixation_window_radius", "min_center_distance_px", "choice_delay_s",
                   "initiation_task_time_ns", "initiation_cue_release_task_time_ns"]
     for opt_idx in range(int(num_afc)):
         fieldnames.extend([
@@ -161,7 +168,8 @@ def parse_args():
         ),
     )
     p.add_argument("--choice_time", type=float, default=None, help="Choice display duration (s)")
-    p.add_argument("--choice_delay", type=float, default=None, help="Delay from final stimulus offset to choice onset (s; default zero)")
+    p.add_argument("--choice_delay", type=float, nargs="+", metavar="SECONDS",
+                   help="One delay after the last stimulus or several to sample per trial")
     p.add_argument(
         "--iti",
         "--ibi",
@@ -182,7 +190,7 @@ def parse_args():
     p.add_argument("--image_size", type=int, nargs=2, default=None, help="Raster draw size (W H)")
     p.add_argument("--debug", action="store_true", default=None, help="Enable debug outputs (write debug images to logs/)")
     p.add_argument("--self_initiation", action="store_true", default=None, help="Require participant to self-initiate each trial by clicking an onset cue")
-    p.add_argument("--fixation_size", type=int, default=None, help="Fixation cross size in pixels; 0 disables fixation")
+    p.add_argument("--fixation_size", type=int, help=argparse.SUPPRESS)  # Legacy launchers, ignored.
     p.add_argument("--fixed_positions", action="store_true", default=None, help="Fix option positions to evenly spaced locations on the stimulus circle")
     p.add_argument("--placement_distribution", choices=("circle", "uniform"), default=None, help="Option placement: circle (default) or uniform over the allowed screen area")
     p.add_argument("--center_point", type=int, nargs=2, default=None, help="Stimulus circle center in participant-centered pixels: X right, Y up; 0 0 is screen center")
@@ -215,6 +223,7 @@ def parse_args():
     p.add_argument("--n_colors", type=int, default=None, help="Expected number of base colors (excluding luminance levels)")
     p.add_argument("--n_shapes", type=int, default=None, help="Expected number of shapes")
     p.add_argument("--n_lum_levels", type=int, default=None, help="Expected number of luminance levels per base color")
+    p.add_argument("--use_luminance_levels", type=int, nargs="+", help="Allowed zero-based luminance indices for ordinary options")
     p.add_argument("--buffer_len_trials", type=int, default=None, help="How many upcoming trials to keep buffered in a background process")
     p.add_argument("--stroke_width", type=float, default=None, help="Optional SVG stroke width override in output pixels")
     p.add_argument("--stroke_color", type=int, nargs=3, default=None, help="Optional SVG stroke RGB override 0-255")
@@ -223,6 +232,8 @@ def parse_args():
     p.add_argument("--main_screen", default=None, help="Main task screen index or output name")
     p.add_argument("--experimenter_screen", default=None, help="Experimenter screen index or output name")
     args = p.parse_args()
+    if args.choice_delay and len(args.choice_delay) == 1:
+        args.choice_delay = args.choice_delay[0]
     if args.display_margin is not None:
         if len(args.display_margin) not in (1, 4):
             p.error("--display_margin requires one value or four values: left right top bottom")
@@ -257,7 +268,7 @@ def run_task(
     initiation_cue_style: str = "checker",
     hold_before_choice: bool = False,
     hold_cue_to_init_time_s: float = 0.0,
-    fixation_size: Optional[int] = None,
+    fixation_size: Optional[int] = None,  # Accepted for legacy callers only.
     refresh_rate: Optional[float] = None,
     touchscreen: bool = False,
     raspi: bool = False,
@@ -299,10 +310,24 @@ def run_task(
     require_saccade_to_all_options: bool = True,
     network_events_config=None,
     block_context_symbol=None,
-    choice_delay: Optional[float] = None,
+    choice_delay: Optional[float | list[float]] = None,
+    reference: Optional[dict] = None,
+    reference_info: Optional[dict] = None,
+    use_luminance_levels: Optional[list[int]] = None,
 ):
     validate_choice_tone(choice_period_idicator_tone)
-    choice_delay = 0.0 if choice_delay is None else float(choice_delay)
+    ref_prob = reference_probability(reference)
+    n_lum_levels = 1 if n_lum_levels is None else int(n_lum_levels)
+    ordinary_levels = (
+        tuple(range(n_lum_levels)) if use_luminance_levels is None else
+        validate_luminance_levels(use_luminance_levels, n_lum_levels, field="use_luminance_levels")
+    )
+    reference_levels = reference_luminance_levels(
+        reference, n_lum_levels, default_levels=ordinary_levels,
+    ) if ref_prob else None
+    delays = choice_delay_values(choice_delay)
+    # Keep placement and stimulus sequences independent of the delay schedule.
+    delay_rng = random.Random(None if seed is None else f"choice-delay:{seed}")
     placement_distribution = normalize_placement_distribution(placement_distribution)
     validate_dot_fixation_config(
         wait_for_saccade_on_dot,
@@ -319,6 +344,7 @@ def run_task(
             eye_tracking_config,
             fixation_criteria_s=fixation_criteria_s,
             fixation_window_radius=fixation_window_radius,
+            sustained=bool(sequential),
         )
         if wait_for_saccade_on_dot else None
     )
@@ -373,6 +399,8 @@ def run_task(
 
     resolved_config_name = str(config_name).strip() if config_name else "active_foraging"
     behavior_fieldnames = _build_behavior_fieldnames(num_afc)
+    if ref_prob:
+        behavior_fieldnames.extend(["is_catch_trial", "reference_set_id"])
     session_logs = SessionLogBundle(
         network_events_config=network_events_config,
         eye_tracking_config=eye_tracking_config,
@@ -406,7 +434,7 @@ def run_task(
             is_memory=bool(is_memory),
         )
         validate_requested_durations(
-            {"isi": isi, "choice_time": choice_time, "choice_delay": choice_delay, "iti": iti,
+            {"isi": isi, "choice_time": choice_time, "iti": iti,
              "timeout_duration_seconds": timeout_duration_seconds},
             positive={"choice_time"},
             context="active_foraging",
@@ -452,18 +480,15 @@ def run_task(
     # Resolve expected dimensions (supports legacy configs by inferring when omitted)
     if n_shapes_expected is None:
         n_shapes_expected = n_shape_defs
-    if n_lum_levels is None:
-        n_lum_levels = 1
     if n_colors_expected is None:
-        if n_color_defs % int(n_lum_levels) != 0:
+        if n_color_defs % n_lum_levels != 0:
             raise ValueError(
                 f"Cannot infer n_colors: color definitions={n_color_defs} not divisible by n_lum_levels={n_lum_levels}"
             )
-        n_colors_expected = int(n_color_defs // int(n_lum_levels))
+        n_colors_expected = n_color_defs // n_lum_levels
 
     n_colors_expected = int(n_colors_expected)
     n_shapes_expected = int(n_shapes_expected)
-    n_lum_levels = int(n_lum_levels)
 
     if n_colors_expected <= 0 or n_shapes_expected <= 0 or n_lum_levels <= 0:
         raise ValueError("n_colors, n_shapes, and n_lum_levels must all be positive integers")
@@ -506,25 +531,42 @@ def run_task(
     # Expected number of color-shape pairs for validation
     expected_len = n_colors_expected * n_shapes_expected
 
-    # Load the subject-selected frequency space.
-    freq_path = Path(freq_space_tsv)
-    if not freq_path.exists():
-        raise FileNotFoundError(f"freq_space_tsv not found: {freq_space_tsv}")
-    freq_df = pd.read_csv(freq_path)
-    freq_flat = freq_df.iloc[:, 0].values
-    if len(freq_flat) != expected_len:
-        raise ValueError(
-            f"freq_space has {len(freq_flat)} entries but expected n_colors*n_shapes={n_colors_expected}*{n_shapes_expected}={expected_len}"
-        )
-    freq_matrix = freq_flat.reshape((n_shapes_expected, n_colors_expected)).T
-    likelihood = freq_matrix.astype(float)
-    total = float(likelihood.sum())
-    if total <= 0.0:
-        msg_logger.log("WARN", "freq_space sums to zero; using uniform distribution")
-        likelihood = np.ones((n_colors_expected, n_shapes_expected), dtype=float) / float(expected_len)
+    # Both the CSV and the worker use shape-major, color-fastest order.
+    if ref_prob:
+        if not reference_info or not os.environ.get(EXACT_SESSION_DIR_ENV):
+            # The launcher already validated its block. Standalone runs must
+            # check their effective CLI settings against any saved weights.
+            reference_info = plan_references(dict(
+                reference=reference, reference_info=reference_info, num_afc=num_afc, seed=seed,
+                n_shapes=n_shapes_expected, n_colors=n_colors_expected, n_lum_levels=n_lum_levels,
+                subject=resolved_subject, freq_space_tsv={resolved_subject: freq_space_tsv},
+            ), None, Path.cwd())
+        correction = reference_info["frequency_correction"]
+        flat_probs = np.asarray(correction["corrected_probabilities"], dtype=float)
+        if (flat_probs.shape != (expected_len,) or not np.isfinite(flat_probs).all()
+                or (flat_probs < 0).any() or not np.isclose(flat_probs.sum(), 1.0)):
+            raise ValueError("Invalid corrected reference probabilities")
+        msg_logger.log("INFO", f"reference_frequency_correction source={freq_space_tsv} "
+                       f"total_variation_distance={correction['total_variation_distance']:.9g}")
     else:
-        likelihood = likelihood / total
-    msg_logger.log("INFO", f"Loaded freq_space from {freq_space_tsv} (sum={total:.6f})")
+        # Disabled variants always use their own original subject map.
+        freq_path = Path(freq_space_tsv)
+        if not freq_path.exists():
+            raise FileNotFoundError(f"freq_space_tsv not found: {freq_space_tsv}")
+        flat_probs = pd.read_csv(freq_path).iloc[:, 0].to_numpy(dtype=float)
+        if len(flat_probs) != expected_len:
+            raise ValueError(
+                f"freq_space has {len(flat_probs)} entries but expected n_colors*n_shapes={expected_len}"
+            )
+        total = float(flat_probs.sum())
+        if total <= 0.0:
+            msg_logger.log("WARN", "freq_space sums to zero; using uniform distribution")
+            flat_probs = np.full(expected_len, 1.0 / expected_len)
+        else:
+            flat_probs = np.clip(flat_probs / total, 0.0, None)
+        msg_logger.log("INFO", f"Loaded freq_space from {freq_space_tsv} (sum={total:.6f})")
+    flat_probs = flat_probs / flat_probs.sum()
+    total_nonzero = np.count_nonzero(flat_probs)
 
     # Load reward space (maps each color-shape pair to a reward level)
     # Initialize default: all pairs have reward 0
@@ -564,9 +606,24 @@ def run_task(
 
     msg_logger.log("INFO", f"Loaded reward_space from {reward_space_tsv}, unique rewards: {sorted(unique_rewards)}")
 
-    # Preloading is deferred until after trial option sampling to avoid rasterizing
-    # the full color x shape x luminance combinatoric space.
-    preloaded: dict = {}
+    # Prepare just the reference images once, outside time-sensitive trials.
+    # Ordinary draws and their buffer are independent of actual reveal progress.
+    references = None
+    if ref_prob:
+        references = ReferenceSchedule(
+            reference_info, ref_prob=ref_prob, shape_ids=shape_ids, color_id_matrix=color_id_matrix,
+            luminance_levels=reference_levels,
+        )
+        reference_images = render_afc_stimuli(
+            references.pairs, shapes=shapes, colors=colors, image_size=image_size, bg=bg,
+            stroke_width=stroke_width, stroke_color=stroke_color,
+            stroke_linejoin=stroke_linejoin, stroke_linecap=stroke_linecap,
+        )
+        msg_logger.log("INFO", "reference_info " + json.dumps({
+            "ref_prob": ref_prob, "start_permutation": reference_info["start_permutation"],
+            "start_position": reference_info["start_position"], "block_seed": reference_info["block_seed"],
+            "luminance_levels": reference_levels,
+        }))
 
     win, main_screen, experimenter_screen = utils.setup_task_window(
         screen_config,
@@ -582,6 +639,16 @@ def run_task(
         )
     except Exception:
         pass
+
+    def _close_display_and_logs():
+        try:
+            utils.close_task_window(win)
+        except Exception:
+            pass
+        try:
+            session_logs.close()
+        except Exception:
+            pass
 
     # Window placement has already been resolved and strictly verified by the
     # shared task-window path above.
@@ -600,6 +667,41 @@ def run_task(
         msg_logger=msg_logger,
         context="active_foraging",
     )
+    main_scene_size = resolve_scene_size(
+        main_screen,
+        fullscreen=bool(fullscreen),
+        requested_size=win_size,
+        realized_size=tuple(win.size),
+    )
+    stimulus_rotation_degrees = software_stimulus_rotation(main_screen.rotation)
+    subject_scene_size = oriented_size(
+        main_scene_size,
+        stimulus_rotation_degrees,
+    )
+    try:
+        # Prepare participant-space geometry once; the display adapter alone
+        # handles native framebuffer orientation.
+        placement = prepare_afc_placement(
+            fixed_positions=fixed_positions,
+            num_afc=num_afc,
+            center_point=center_point if placement_distribution == "circle" else None,
+            stim_range_radius=stim_range_radius,
+            stim_size=image_size,
+            effective_win_size=subject_scene_size,
+            display_margin=display_margin,
+            placement_distribution=placement_distribution,
+            choice_hitbox_scale=1.25 if touchscreen else 1.0,
+            initiation_cue_position_px=initiation_cue_center_position or (0, 0),
+            fixed_layout_rotation_degrees=stimulus_rotation_degrees,
+        )
+        if dot_fixation_gate is not None:
+            placement.validate_gaze_radius(fixation_window_radius)
+            pump_control.settings.request_validators["fixation_window_radius"] = placement.validate_gaze_radius
+    except ValueError as exc:
+        msg_logger.log("ERROR", str(exc))
+        _close_display_and_logs()
+        raise
+
     if experimenter_screen is not None:
         experimenter_preview = ExperimenterPreview(
             experimenter_screen,
@@ -649,7 +751,11 @@ def run_task(
             dur_fr, dur_s = (0, 0.0)
         isi_fr, isi_s = _q(isi, at_least_one=False)
         ch_fr, ch_s = _q(choice_time, at_least_one=False)
-        ch_delay_fr, ch_delay_s = _q(choice_delay, at_least_one=False)
+        delay_plans = [plan_frame_duration(delay, fps) for delay in delays]
+        delay_text = ", ".join(
+            f"{plan.requested_s:.6f}s-> {plan.frame_count}fr({plan.scheduled_s:.6f}s)"
+            for plan in delay_plans
+        )
         iti_frames, iti_s = _q(iti, at_least_one=False)
         msg_logger.log(
             "INFO",
@@ -658,27 +764,12 @@ def run_task(
                 f"duration={duration:.6f}s-> {dur_fr}fr({dur_s:.6f}s) "
                 f"isi={isi:.6f}s-> {isi_fr}fr({isi_s:.6f}s) "
                 f"choice_time={choice_time:.6f}s-> {ch_fr}fr({ch_s:.6f}s) "
-                f"choice_delay={choice_delay:.6f}s-> {ch_delay_fr}fr({ch_delay_s:.6f}s) "
+                f"choice_delay={delay_text} "
                 f"iti={iti:.6f}s-> {iti_frames}fr({iti_s:.6f}s)"
             ),
         )
     except Exception:
         pass
-    # determine fixation size (allow 0 to disable fixation). If caller
-    # didn't provide one, default to 32.
-    if fixation_size is None:
-        fixation_size = 32
-    main_scene_size = resolve_scene_size(
-        main_screen,
-        fullscreen=bool(fullscreen),
-        requested_size=win_size,
-        realized_size=tuple(win.size),
-    )
-    stimulus_rotation_degrees = software_stimulus_rotation(main_screen.rotation)
-    subject_scene_size = oriented_size(
-        main_scene_size,
-        stimulus_rotation_degrees,
-    )
     session_logs.set_eye_tracking_screen(main_scene_size, stimulus_rotation_degrees)
     utils.configure_sync_bar(
         win, sync_bar, sync_pin=sync_pin, event_logger=logger,
@@ -687,12 +778,6 @@ def run_task(
         experimenter_preview=experimenter_preview,
         rotation_degrees=stimulus_rotation_degrees,
         frame_duration_s=frame_dur, msg_logger=msg_logger,
-    )
-    fix = utils.make_fixation_cross(
-        win,
-        size=fixation_size,
-        color=(255, 255, 255),
-        ori=stimulus_rotation_degrees,
     )
     reward_counts = {0: 0, 1: 0, 2: 0, 3: 0}
     try:
@@ -710,14 +795,11 @@ def run_task(
     def _show_preview_idle() -> None:
         if experimenter_preview is None:
             return
-        preview_fixation_size = int(getattr(fix, "height", 0)) if fix is not None else None
         experimenter_preview.show_static_scene(
             bg_rgb_255=bg,
             main_size=subject_scene_size,
             images=[],
             dots=[],
-            fixation_size=preview_fixation_size,
-            fixation_color=(255, 255, 255),
             reward_counts=reward_counts,
             highlight_box=None,
             main_rotation_deg=0,
@@ -866,17 +948,6 @@ def run_task(
             _deliver_manual_reward()
         return bool(experimenter_preview is not None and experimenter_preview.poll())
 
-    # Base color-shape probabilities (luminance sampled uniformly after base pair draw).
-    flat_probs = np.array([likelihood[color_idx, shape_idx] for (shape_idx, color_idx) in base_pairs], dtype=float)
-    # numerical safety: ensure non-negative
-    flat_probs = np.clip(flat_probs, 0.0, None)
-    total_nonzero = np.count_nonzero(flat_probs)
-    if flat_probs.sum() <= 0.0:
-        msg_logger.log("WARN", "Likelihood distribution sums to zero or all entries are zero; using uniform sampling instead")
-        flat_probs = np.ones_like(flat_probs) / float(len(flat_probs))
-    else:
-        flat_probs = flat_probs / float(flat_probs.sum())
-
     # Configure background trial buffer worker (separate process/core).
     run_indefinitely = int(n_trials) <= 0
     buffer_len_trials = max(1, int(buffer_len_trials) if buffer_len_trials is not None else 5)
@@ -888,6 +959,7 @@ def run_task(
         "flat_probs": flat_probs.tolist(),
         "num_afc": int(num_afc),
         "n_lum_levels": int(n_lum_levels),
+        "use_luminance_levels": ordinary_levels,
         # Attempts continue until n registered choices, including replacement
         # attempts after hold failures, gaze timeouts and unanswered choices.
         "n_trials": 0,
@@ -925,6 +997,21 @@ def run_task(
                 else:
                     msg_logger.log("WARN", f"cpu_affinity_restore_failed {restore_detail}")
 
+    has_reference = False
+    trial_meta: Dict[str, Any] = {}
+
+    def _record_reference() -> str:
+        # Log after the timed outcome, or during cleanup if the trial stopped
+        # early. Pop the timestamp so the last trial can never count twice.
+        if has_reference:
+            onset = trial_meta.pop("option_1_on_perf_ns", None)
+            if onset is not None:
+                return references.record_reveal(
+                    trial_num=trial_num, timestamp_perf_ns=onset,
+                    reward_level=reward_map[trial_options[0]], message_logger=msg_logger,
+                )
+        return ""
+
     def _flush_between_trials() -> None:
         try:
             if choice_tone is not None:
@@ -959,7 +1046,8 @@ def run_task(
         "presentation": {
             "sequential": bool(sequential), "is_memory": bool(is_memory),
             "isi_s": float(isi), "duration_s": float(duration), "choice_time_s": float(choice_time),
-            "choice_delay_s": choice_delay,
+            "choice_delay_s": list(delays) if isinstance(choice_delay, list) else delays[0],
+            "fixation_size": 0,
             "choice_hitbox_scale": 1.25 if touchscreen else 1.0,
         },
         "implementation": {
@@ -982,21 +1070,6 @@ def run_task(
         return f"{float(value):.9f}"
 
     try:
-        # Prepare participant-space geometry once; the display adapter alone
-        # handles native framebuffer orientation.
-        placement = prepare_afc_placement(
-            fixed_positions=fixed_positions,
-            num_afc=num_afc,
-            center_point=center_point if placement_distribution == "circle" else None,
-            stim_range_radius=stim_range_radius,
-            stim_size=image_size,
-            effective_win_size=subject_scene_size,
-            display_margin=display_margin,
-            placement_distribution=placement_distribution,
-            choice_hitbox_scale=1.25 if touchscreen else 1.0,
-            initiation_cue_position_px=initiation_cue_center_position or (0, 0),
-            fixed_layout_rotation_degrees=stimulus_rotation_degrees,
-        )
         msg_logger.log(
             "INFO",
             f"stimulus_placement distribution={placement_distribution} "
@@ -1040,17 +1113,22 @@ def run_task(
             if payload.get("type") == "done":
                 break
             trial_num = int(payload.get("trial_idx", trial_num))
+            trial_meta = {}
+            has_reference = references is not None and references.replace_first(
+                trial_options, trial_option_meta, preloaded, reference_images,
+            )
             msg_logger.log(
                 "INFO",
                 f"trial_loaded trial_num={trial_num} trial_option_meta={trial_option_meta}",
             )
 
-            positions = placement.sample()
+            trial_delay = delay_rng.choice(delays) if len(delays) > 1 else delays[0]
+            spacing = placement.gaze_spacing_px(trial_fixation_radius) if gate_enabled else 0.0
+            positions = placement.sample(min_center_distance_px=spacing)
 
             for i, pos in enumerate(positions, start=1):
                 msg_logger.log("INFO", f"position_assigned trial_num={trial_num} option_num={i} screen_px={pos}")
 
-            trial_meta: Dict[str, Any] = {}
             _show_preview_idle()
             aborted, choice_info = utils.present_trial_with_persistent_dots(
                 win=win,
@@ -1059,11 +1137,11 @@ def run_task(
                 positions=positions,
                 duration=duration,
                 choice_time=choice_time,
-                choice_delay=choice_delay,
+                choice_delay=trial_delay,
                 dot_size=dot_size,
                 dot_color=dot_color,
                 bg_rect=bg_rect,
-                fix=fix,
+                fix=None,
                 logger=logger,
                 trial_num=trial_num,
                 isi=isi,
@@ -1074,7 +1152,6 @@ def run_task(
                 initiation_hitbox_scale=INITIATION_HITBOX_SCALE,
                 hold_before_choice=hold_before_choice,
                 hold_cue_to_init_time_s=hold_cue_to_init_time_s,
-                white_fixation_until_choice=True,
                 msg_logger=msg_logger,
                 fps=fps,
                 sequential=sequential,
@@ -1148,6 +1225,7 @@ def run_task(
                 # manual pulse must not truncate or lengthen the trial's pulse.
                 poll_callback=lambda: _poll_experimenter_controls(allow_manual_reward=False),
             )
+            reference_set = _record_reference()
             if iti_start_ns is None:
                 task_end_notes = "experimenter_exit"
                 msg_logger.log("WARN", f"experimenter_exit_during_outcome_interval trial_num={trial_num}")
@@ -1183,6 +1261,8 @@ def run_task(
                 "trial_num": trial_num,
                 "pump_pulse_time": pump_pulse_time_seconds,
                 "fixation_window_radius": trial_fixation_radius,
+                "min_center_distance_px": spacing,
+                "choice_delay_s": trial_delay if sequential or is_memory else 0.0,
                 "initiation_task_time_ns": trial_meta.get("initiation_task_time_ns", ""),
                 "initiation_cue_release_task_time_ns": trial_meta.get("initiation_cue_release_task_time_ns", ""),
                 "choice_made_index": chosen_idx_row,
@@ -1198,6 +1278,9 @@ def run_task(
                 behavior_row[f"shape_{opt_idx}"] = int(shape_idx)
                 behavior_row[f"color_{opt_idx}"] = int(base_color_idx)
                 behavior_row[f"lum_{opt_idx}"] = int(lum_idx)
+            if references is not None:
+                behavior_row["is_catch_trial"] = int(bool(reference_set))
+                behavior_row["reference_set_id"] = reference_set
 
             if chosen_idx_row_1based is not None:
                 chosen_shape_row, chosen_color_row, chosen_lum_row = trial_option_meta[chosen_idx_row_1based - 1]
@@ -1269,12 +1352,15 @@ def run_task(
         except Exception:
             pass
         utils.finish_block_sync(win, suppress_errors=True)
+        _record_reference()
         _flush_between_trials()
         try:
             buffer_mgr.close()
         except Exception:
             pass
         try:
+            if references is not None:
+                msg_logger.log("INFO", f"reference_summary shown={references.shown} ref_prob={ref_prob}")
             msg_logger.log("INFO", f"session_end status={task_end_notes}")
         except Exception:
             pass
@@ -1283,14 +1369,7 @@ def run_task(
                 experimenter_preview.close()
         except Exception:
             pass
-        try:
-            utils.close_task_window(win)
-        except Exception:
-            pass
-        try:
-            session_logs.close()
-        except Exception:
-            pass
+        _close_display_and_logs()
     return task_end_notes
 
 
@@ -1400,6 +1479,8 @@ def main():
     try:
         task_end_status = run_task(
             block_context_symbol=cfg.get("block_context_symbol"),
+            reference=cfg.get("reference"),
+            reference_info=cfg.get("reference_info"),
             network_events_config=load_network_event_settings({**cfg, "subject": subject}, config_path=args.config),
             eye_tracking_config=load_eye_tracking_settings(cfg),
             colors_tsv=colors_tsv,
@@ -1432,7 +1513,6 @@ def main():
             hold_before_choice=initiation_config.hold_before_choice,
             choice_period_idicator_tone=cfg.get("choice_period_idicator_tone", False),
             hold_cue_to_init_time_s=initiation_config.hold_cue_to_init_time_s,
-            fixation_size=_get("fixation_size", cfg.get("fixation_size", None)),
             refresh_rate=refresh_rate,
             touchscreen=touchscreen,
             raspi=_get("raspi", cfg.get("raspi", False)),
@@ -1460,6 +1540,7 @@ def main():
             n_colors_expected=n_colors_expected,
             n_shapes_expected=n_shapes_expected,
             n_lum_levels=n_lum_levels,
+            use_luminance_levels=_get("use_luminance_levels"),
             config_name=config_name,
             buffer_len_trials=buffer_len_trials,
             stroke_width=stroke_width,

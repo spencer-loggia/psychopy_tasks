@@ -1935,6 +1935,11 @@ def present_trial_with_persistent_dots(
     dot_records: List[Dict[str, Any]] = []
     fixation_positions = []
     saccade_timed_out = False
+    # Only a sequential active-foraging acceptance arms sustained monitoring.
+    # Each gate has one local target (1), independent of its trial option index.
+    fixated_option = None
+    fixation_offset_s = None
+    fixation_break_s = None
     saccade_timeout_s = (
         math.inf if dot_fixation_gate is None or saccade_wait_timeout_s is None
         else float(saccade_wait_timeout_s)
@@ -2222,9 +2227,17 @@ def present_trial_with_persistent_dots(
 
     def _record_option_scene(timing, visible_indices, *, option_phase=True) -> None:
         """Record a successfully displayed option scene, never a planned one."""
-        nonlocal preview_option_phase, first_option_flip_perf_ns
+        nonlocal preview_option_phase, first_option_flip_perf_ns, fixation_offset_s
         visible_indices = set(visible_indices)
         if is_active_foraging:
+            if fixated_option in visible_option_indices and fixation_offset_s is None:
+                # Keep checking delayed camera reports in the existing gap,
+                # but never require gaze to stay on the dot after image off.
+                fixation_offset_s = timing.actual_perf_s
+            # Capture only the first successful flip of option 1. Check this
+            # specific index because gaze can reveal options out of order.
+            if trial_meta is not None and 1 in visible_indices and 1 not in revealed_option_indices:
+                trial_meta["option_1_on_perf_ns"] = timing.actual_perf_ns
             set_recalibration_targets(
                 win, ([item["pos"] for item in dot_records]
                       + [positions[index - 1] for index in visible_indices]) if option_phase else [],
@@ -2318,6 +2331,23 @@ def present_trial_with_persistent_dots(
             )
         return False, None
 
+    def _sequential_fixation_lost() -> bool:
+        """Poll the latched gate without waiting for acquisition or logging on a flip."""
+        nonlocal fixation_break_s
+        if fixation_break_s is not None:
+            return True
+        now = time.perf_counter()
+        state = dot_fixation_gate.status(now_s=now)
+        if state is FIXATION_UNAVAILABLE or state == 1:
+            return False
+        lost_s = getattr(dot_fixation_gate, "break_perf_s", None)
+        if lost_s is None:
+            lost_s = now
+        if fixation_offset_s is not None and lost_s >= fixation_offset_s:
+            return False
+        fixation_break_s = lost_s
+        return True
+
     def _poll_pre_choice_input(reason: str, *, on_touch=None) -> bool:
         # Preserve holds across registration gaps, but use a much shorter
         # evidence window to reveal stimuli or open choice. Longer gaps wait
@@ -2340,6 +2370,8 @@ def present_trial_with_persistent_dots(
                     on_touch(touch_sample)
             if _should_abort(reason):
                 return True
+            if fixated_option is not None and _sequential_fixation_lost():
+                return True
             if not enforce_initiation_hold or initiation_can_progress:
                 return False
             service_sync_bar(win)
@@ -2347,7 +2379,19 @@ def present_trial_with_persistent_dots(
 
     def _interrupted_result() -> Tuple[bool, None]:
         if dot_fixation_gate is not None:
-            dot_fixation_gate.stop()
+            if fixated_option is None:
+                dot_fixation_gate.stop()
+            else:
+                dot_fixation_gate.stop(blocking=False)
+        if fixation_break_s is not None:
+            logger.log_interaction(
+                trial_num=trial_num, event="fixation_broken", timestamp_perf_s=fixation_break_s,
+            )
+            _log_message(msg_logger, "INFO", f"fixation_broken trial_num={trial_num} "
+                         f"option_index={fixated_option} perf_s={fixation_break_s:.9f}")
+            if trial_meta is not None:
+                trial_meta["fixation_broken"] = True
+            return _finish_incomplete_trial()
         if saccade_timed_out or initiation_cue_released:
             return _finish_incomplete_trial()
         return True, None
@@ -2840,10 +2884,16 @@ def present_trial_with_persistent_dots(
         if white_fixation_until_choice:
             _set_fixation_color((0, 0, 0))
 
+    def _signal_fixated_choice() -> None:
+        # With zero delay the response-opening swap also ends the final
+        # stimulus. Do not cue a response if fixation broke during this swap.
+        if not _sequential_fixation_lost():
+            on_choice_start()
+
     def _open_choice_input() -> None:
         if not choice_input_armed and on_choice_start is not None:
             arm_flip_timestamp(win)
-            win.callOnFlip(on_choice_start)
+            win.callOnFlip(_signal_fixated_choice if fixated_option is not None else on_choice_start)
         _arm_choice_input()
 
     def _process_choice_touch(touch_sample, *, origin: str, acquire_position=True) -> None:
@@ -2976,7 +3026,11 @@ def present_trial_with_persistent_dots(
         )
 
     def _start_dot_fixation(timing, targets):
+        nonlocal fixated_option, fixation_offset_s
         if dot_fixation_gate is not None:
+            if fixated_option is not None and _sequential_fixation_lost():
+                return
+            fixated_option = fixation_offset_s = None
             fixation_positions[:] = targets
             dot_fixation_gate.start(
                 targets,
@@ -3024,7 +3078,7 @@ def present_trial_with_persistent_dots(
 
     def _wait_for_dot_fixation(dot_timing, option_index):
         """Return accepted, skipped, or aborted while retaining the static dot."""
-        nonlocal next_visual_target_perf_s
+        nonlocal next_visual_target_perf_s, fixated_option
         deadline = dot_timing.actual_perf_s + saccade_timeout_s
         required = require_saccade_to_all_options or option_index == 1
         try:
@@ -3045,6 +3099,8 @@ def present_trial_with_persistent_dots(
                     accepted = dot_fixation_gate.status(now_s=now)
                     if accepted is not None and accepted is not FIXATION_UNAVAILABLE:
                         _log_fixation_accepted(option_index, now)
+                        if is_active_foraging:
+                            fixated_option = option_index
                         result = "accepted"
                     else:
                         service_sync_bar(win, deadline_perf_s=deadline)
@@ -3056,7 +3112,8 @@ def present_trial_with_persistent_dots(
                     next_visual_target_perf_s = None
                 return result
         finally:
-            dot_fixation_gate.stop()
+            if fixated_option is None:
+                dot_fixation_gate.stop()
 
     def _run_gaze_contingent_options(dot_timing):
         """Reveal only the fixated option, swapping only when visibility changes."""
@@ -3285,6 +3342,10 @@ def present_trial_with_persistent_dots(
                 requested_timestamp_perf_ns=stim_timing.requested_perf_ns,
                 requested_duration=stim_plan.requested_s,
             )
+            # A loss while the blocking swap was in progress still produced
+            # a real onset. Record it above and remove the image immediately.
+            if fixated_option is not None and _sequential_fixation_lost():
+                return _interrupted_result()
             _show_preview(current_preview_image)
             next_visual_target_perf_s = transition_scheduler.target_after(
                 flip_perf,
@@ -3490,6 +3551,11 @@ def present_trial_with_persistent_dots(
             _record_option_scene(
                 choice_timing, [] if is_memory else choice_indices,
             )
+            if fixated_option is not None:
+                if _sequential_fixation_lost():
+                    return _interrupted_result()
+                dot_fixation_gate.stop(blocking=False)
+                fixated_option = None
             next_visual_target_perf_s = None
             _build_choice_hit_targets()
             _start_choice_window(choice_timing)

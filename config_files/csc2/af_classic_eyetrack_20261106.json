@@ -52,7 +52,6 @@
   "n": 120,
 
   "fullscreen": true,
-  "fixation_size": 20,
   "dot_size": 40,
   "dot_color": [50, 50, 50],
   "init_dot_color": [50, 50, 50],

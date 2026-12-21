@@ -1,8 +1,8 @@
 { 
   "config_name": "csc2_foraging_classic",
   "subject": "test",
-  "n_colors": 36,
-  "n_shapes": 36, 
+  "n_colors": 108,
+  "n_shapes": 108, 
   "n_lum_levels": 11,
   "shapes_tsv": "./task/resources/csc2/shape_definitions.tsv",
   "colors_tsv": "./task/resources/csc2/mt2_062026_amoledB_colors.tsv",
@@ -52,7 +52,6 @@
   "n": 120,
 
   "fullscreen": true,
-  "fixation_size": 20,
   "dot_size": 40,
   "dot_color": [50, 50, 50],
   "init_dot_color": [50, 50, 50],

@@ -43,7 +43,7 @@ _LOG = logging.getLogger(__name__)
 class UARTEyeTrackerConfig:
     device: str = "/dev/ttyAMA10"
     baud: int = 460800
-    poll_rate_hz: float = 100.0
+    poll_rate_hz: float = 125.0
     max_sample_age_s: float = 0.15
     response_timeout_s: float = 0.25
     state_timeout_s: float = 10.0

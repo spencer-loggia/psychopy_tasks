@@ -1,4 +1,4 @@
-"""Fixation-contingent rapid serial presentation of uniform shape/color pairs."""
+"""Fixation-contingent serial presentation of uniform and replayed stimuli."""
 
 import argparse
 from collections import deque
@@ -16,13 +16,14 @@ if str(_project_root) not in sys.path:
 from psychopy import event, visual
 
 from bin import utils
-from bin.afc_stimuli import load_afc_stimulus_space, generate_sampled_trial, decode_sampled_trial
+from bin.afc_stimuli import load_afc_stimulus_space, decode_sampled_trial, validate_luminance_levels
 from bin.affinity import build_main_and_worker_affinity_plan, set_process_cpu_affinity
 from bin.config import load_config, validate_config
 from bin.daqc2_outputs import DAQC2DigitalOutputs, TriggeredDOUTPulseController
 from bin.dot_fixation import DotFixationGate, FIXATION_ACCEPT_FRACTION, FIXATION_RADIUS_EPSILON_PX
 from bin.eye_tracking_config import load_eye_tracking_settings
 from bin.fixation_reward import SustainedFixationReward
+from bin.foraging_replay import RSVPSampler, STATE_KEY as REPLAY_KEY
 from bin.frame_timing import (
     DEFAULT_FLIP_SUBMISSION_LEAD_FRACTION, flip_with_timestamps, validate_requested_durations, wait_until,
 )
@@ -51,6 +52,8 @@ def run_task(cfg, *, screen_config, config_path=None):
     ])
     if cfg.get("fixed_positions", True) is not True:
         raise ValueError("RSVP currently requires fixed_positions=true")
+    sampler = RSVPSampler(cfg)
+    warned_exhausted = False
     eye_settings = load_eye_tracking_settings(cfg)
     n = cfg["n"]
     duration, iti = float(cfg["duration"]), float(cfg["iti"])
@@ -87,11 +90,15 @@ def run_task(cfg, *, screen_config, config_path=None):
     )
     if space.native_svg_mode:
         raise ValueError("RSVP requires n_colors > 0")
+    levels = cfg.get("use_luminance_levels")
+    if levels is not None:
+        levels = validate_luminance_levels(levels, space.n_lum_levels, field="use_luminance_levels")
     base_pairs = [(shape, color) for shape in range(len(space.shapes)) for color in range(space.n_colors)]
     worker_cfg = dict(
         base_pairs=base_pairs, shape_ids=list(space.shapes), color_id_matrix=space.color_id_matrix.tolist(),
         flat_probs=[1 / len(base_pairs)] * len(base_pairs), total_nonzero=len(base_pairs),
         num_afc=1, n_lum_levels=space.n_lum_levels, n_trials=0, image_size=image_size,
+        use_luminance_levels=levels,
         bg=space.bg, shapes={str(k): str(v) for k, v in space.shapes.items()},
         colors=space.colors, seed=cfg.get("seed"),
         **{key: cfg.get(key) for key in ("stroke_width", "stroke_color", "stroke_linejoin", "stroke_linecap")},
@@ -128,6 +135,8 @@ def run_task(cfg, *, screen_config, config_path=None):
         logger, messages = logs.event_logger, logs.message_logger
         messages.log("INFO", f"session_start task=rsvp config_name={cfg['config_name']} "
                      f"subject={str(cfg['subject']).strip()} session_dir={logs.session_dir}")
+        if sampler.probability and not sampler.pool:
+            messages.log("WARN", f"{REPLAY_KEY} missing or empty, using uniform RSVP draws")
         win, main, experimenter = utils.setup_task_window(
             screen_config, bg_rgb_255=space.bg, fullscreen=cfg.get("fullscreen", True),
             size=cfg.get("win_size"), allow_same_screen=True,
@@ -182,7 +191,7 @@ def run_task(cfg, *, screen_config, config_path=None):
         pump = TriggeredDOUTPulseController(outputs, bit=cfg.get("pump_pin", 0))
         pump.start()
         buffer = utils.TrialBufferManager(
-            trial_generator_func=generate_sampled_trial, config=worker_cfg,
+            trial_generator_func=sampler, config=worker_cfg,
             buffer_size=max(1, int(cfg.get("buffer_len_trials", 5))), start_idx=1,
         )
         if affinity.get("main_cpu_affinity"):
@@ -346,6 +355,7 @@ def run_task(cfg, *, screen_config, config_path=None):
             message_logger=messages,
             on_interrupted_clear=begin_timeout,
             onset_ready=lambda: policy.presentation_ready,
+            fixation_gate=gate,
         )
 
         def prepare():
@@ -363,12 +373,14 @@ def run_task(cfg, *, screen_config, config_path=None):
             stimulus.pos = rotate_centered_point(center, rotation)
             return dict(
                 pair=pair, metadata=metadata[0], stimulus=stimulus, position=center,
+                re_presentation_index=payload.get("re_presentation_index"),
+                re_presentation_fallback=payload.get("re_presentation_fallback", False),
                 preview=dict(image_payload=serialize_preview_image(rendered[pair]),
                              pos=center, size=image_size, ori=0) if preview is not None else None,
             )
 
         # All textures for an uninterrupted block are prepared before its cue.
-        # An interrupted attempt gets a fresh uniform sample during timeout.
+        # Only interrupted ordinary items need a new draw during timeout.
         prepared = deque(prepare() for _ in range(n))
         messages.log("INFO", "rsvp_settings " + json.dumps({
             "stimuli": {
@@ -376,7 +388,11 @@ def run_task(cfg, *, screen_config, config_path=None):
                 "colors_tsv": str(Path(cfg["colors_tsv"]).resolve()),
                 "n_shapes": len(space.shapes), "n_colors": space.n_colors,
                 "n_lum_levels": space.n_lum_levels, "seed": cfg.get("seed"),
-                "sampling": "uniform_base_pairs_and_luminance_with_replacement",
+                "use_luminance_levels": levels,
+                "sampling": ("uniform_and_active_foraging_replay" if sampler.pool else
+                             "uniform_base_pairs_and_luminance_with_replacement"),
+                "re_presentation_prob": sampler.probability,
+                "re_presentation_pool_size": len(sampler.pool),
                 "image_size": image_size, "background_rgb": space.bg,
                 **{key: cfg.get(key) for key in ("stroke_width", "stroke_color", "stroke_linejoin", "stroke_linecap")},
             },
@@ -457,11 +473,23 @@ def run_task(cfg, *, screen_config, config_path=None):
                 if poll():
                     break
                 current_item = prepared[0]
-                current_item["settings"] = live_settings.values
+                replay_index = current_item["re_presentation_index"]
+                current_item["settings"] = {
+                    **live_settings.values,
+                    "is_re_presentation": int(replay_index is not None),
+                    "re_presentation_index": "" if replay_index is None else replay_index,
+                }
                 completed, offset = sequence.present(current_item, target=target)
-                current_item = None
                 if offset is not None:
                     prepared.popleft()
+                    if current_item["re_presentation_fallback"] and not warned_exhausted:
+                        messages.log("WARN", f"{REPLAY_KEY} exhausted for new draws, using uniform RSVP draws")
+                        warned_exhausted = True
+                    if not completed and (current_item.get("outcome") == "blink" or replay_index is not None):
+                        # Preserve this texture for a later valid attempt without
+                        # drawing a replacement in the middle of a fixation bout.
+                        prepared.append(current_item)
+                current_item = None
                 if interrupted is not None:
                     break
                 if offset is None:
@@ -546,6 +574,7 @@ def main():
     for name in ("n", "seed"):
         parser.add_argument("--" + name, type=int)
     parser.add_argument("--refresh_rate", type=float)
+    parser.add_argument("--use_luminance_levels", type=int, nargs="+", help="Allowed zero-based luminance indices for fresh draws")
     args = parser.parse_args()
     cfg = load_config(args.config)
     cfg.update({key: value for key, value in vars(args).items()

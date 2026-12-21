@@ -23,6 +23,7 @@ from bin.block_sync import (
     EXPERIMENT_NUMBER_ENV, BLOCK_NUMBER_ENV, EXPERIMENT_DATE_ENV, validate_identity,
 )
 from bin.config import load_config
+from bin import foraging_references, foraging_replay, video_references
 from bin.network_events import load_network_event_settings
 from bin.config_snapshot import build_launch_config_snapshot, build_task_config_snapshot
 from bin.run_identity import BLOCK_ID_ENV, EXPERIMENT_ID_ENV, BLOCK_IDENTITY_FILENAME, new_run_id
@@ -36,6 +37,7 @@ from bin.eye_tracking_config import (
 )
 from bin.logger import (
     CALIBRATION_FILENAME,
+    MESSAGE_LOG_FILENAME,
     EVENT_LIBRARY_ENV,
     EXACT_SESSION_DIR_ENV,
     sanitize_filename_component,
@@ -53,6 +55,8 @@ from interface.subject_calibration import SubjectCalibrationStore, validate_eye_
 BLOCKS_FILENAME = "blocks.tsv"
 STATE_FILENAME = "state.json"
 BLOCK_CONFIG_FILENAME = "config.json"
+_REFERENCE_TASKS = {"active_foraging": foraging_references, "play_video": video_references}
+_REFERENCE_STATE_KEYS = {module.STATE_KEY for module in _REFERENCE_TASKS.values()}
 _EYE_CALIBRATION_COEFFICIENTS = CALIBRATION_KEYS
 BLOCK_FIELDS = (
     "block_name",
@@ -418,6 +422,11 @@ class ExperimentManager:
             injected[key] = copy.deepcopy(value)
 
         for state_name, state_value in self.state.items():
+            # Keep experiment-wide histories out of individual block configs.
+            if state_name in _REFERENCE_STATE_KEYS or state_name in {foraging_replay.STATE_KEY, foraging_replay.SPACE_KEY}:
+                continue
+            if state_name == "add_re_present_stimuli" and launch_path.stem != "active_foraging":
+                continue
             if state_name in {"subject", "git_commit", "hostname", "os_details", "python_version", "experiment_id", "block_id"}:
                 continue
             if isinstance(state_value, list) and state_value and isinstance(state_value[-1], dict):
@@ -471,6 +480,22 @@ class ExperimentManager:
                 "main": os.environ[MAIN_SCREEN_ENV],
                 "experimenter": os.environ.get(SECONDARY_SCREEN_ENV, ""),
             }
+
+        if launch_path.stem in {"active_foraging", "rsvp"}:
+            foraging_replay.prepare_block(
+                launch_path.stem, block_config, self.state, working_dir=self.working_dir,
+            )
+        references = _REFERENCE_TASKS.get(launch_path.stem)
+        if references is not None:
+            block_config.pop("reference_info", None)
+            previous = self.state.get(references.STATE_KEY)
+            info = references.plan_references(
+                block_config, self.state, self.working_dir, block_num=block_num,
+            )
+            if info is not None:
+                block_config["reference_info"] = info
+                if self.state[references.STATE_KEY] != previous:
+                    self._write_state()
 
         # Invalid settings must not leave a directory that blocks retrying the
         # same block after the operator corrects the config.
@@ -532,6 +557,28 @@ class ExperimentManager:
             raise ValueError(f"Block {block.block_num} is not the active block")
         self.blocks[-1]["end_time"] = self._block_datetime()
         self._write_blocks()
+        task = block.launch_path.stem
+        references = _REFERENCE_TASKS.get(task)
+        if task in {"active_foraging", "rsvp"} or (references and references.STATE_KEY in self.state):
+            config = json.loads(block.config_path.read_text(encoding="utf-8"))
+            updated_state = self.state.copy()
+            changed = foraging_replay.finish_block(
+                task, config, updated_state, block.output_dir, working_dir=self.working_dir,
+            )
+            info = config.get("reference_info") if references else None
+            finish_reference = info and "num_shown" not in info
+            if finish_reference:
+                key = references.STATE_KEY
+                updated_state[key] = copy.deepcopy(self.state[key])
+                references.finish_references(
+                    updated_state[key], info, block.output_dir / MESSAGE_LOG_FILENAME,
+                )
+            if changed or (finish_reference and info["num_shown"]):
+                self.state.clear()
+                self.state.update(updated_state)
+                self._write_state()
+            if changed or finish_reference:
+                _write_json_atomic(block.config_path, config)
         self._import_calibration(block.output_dir / CALIBRATION_FILENAME)
 
     def _import_calibration(self, calibration_path: Path) -> bool:

@@ -82,9 +82,9 @@ Select `trainings` → `touch_and_hold` in the Raspberry Pi interface, or run:
 python task/trainings/touch_and_hold.py --config config_files/trainings/touch_and_hold.json
 ```
 
-The initial config uses the same checker initiation cue, `[300, -480]` subject-centered
+The initial config uses the same dotted checker initiation cue, `[300, -480]` subject-centered
 position, palette background, cue size, Gaussian mask, and pressed feedback as
-`config_files/csc2/yuri_headfix_train_noseq_nomem_20260930.json`. Position conversion,
+`config_files/csc2/af_classic_eyetrack_20261106.json`. Position conversion,
 software screen rotation, and cue construction are shared with active foraging.
 
 - `duration`: trial length in seconds from the first cue touch; `null` removes the time limit.
@@ -979,10 +979,10 @@ Other tasks use the same session packaging and shared schemas but simpler task-s
 
 - `random_image_sequence` treats each image presentation as a trial and logs one behavior row per image.
 - `afc_trial_sequence` logs one behavior row per trial, including the option list and any choice touch.
-- `play_video` takes an explicit `video_files` list, a required
+- `play_video` takes a `video_files` list or name-to-path mapping, a required
   `clip_duration_seconds`, and a positive `num_clips`. Subject-screen taps do
-  not interrupt playback; the task completes after `num_clips` clips. Each
-  trial randomly selects one source, uniformly selects a valid temporal start
+  not interrupt playback. The task completes after `num_clips` clips. Each
+  ordinary trial randomly selects one source, uniformly selects a valid temporal start
   aligned to that source's PTS origin and configured video-frame timebase, and
   presents the fixed-duration clip without extracting a temporary file. A
   dedicated `multiprocessing` `spawn` worker uses ffpyplayer directly to seek,
@@ -1136,7 +1136,7 @@ Other tasks use the same session packaging and shared schemas but simpler task-s
   skipped rather than replayed. `pump_on` and `pump_off` log rows contain both
   requested and actual edge timestamps. Optional `daq.address`/`daq_address`
   and `daq.module_name`/`daq_module_name` select the board and driver.
-- `play_video` treats each randomly selected temporal clip as a trial. It logs
+- `play_video` treats each clip as a trial. It logs
   clip start/end and video sync on/off edges, but does not log every displayed
   video frame.
 
@@ -1158,6 +1158,40 @@ A minimal video-source portion of the configuration is:
   "reward_interval": 60.0
 }
 ```
+
+Video Reference Clips
+---------------------
+`config_files/video/play_video_config.json` uses named sources. Each entry in `reference.clips` is
+`[CLIP_NAME, VIDEO_NAME, START_TIME]`.
+
+```json
+{
+  "video_files": {
+    "monkey_kingdom": "/mnt/data/stim_videos/preproc/monkey_kingdom.mp4"
+  },
+  "clip_duration_seconds": 80.0,
+  "num_clips": 1,
+  "frame_rate": 24,
+  "reference": {
+    "ref_prob": 0.5,
+    "clips": [
+      ["mk_1", "monkey_kingdom", 600],
+      ["mk_2", "monkey_kingdom", 2800]
+    ]
+  }
+}
+```
+
+- Each clip slot independently uses a reference with probability `reference.ref_prob`. Otherwise the task
+  selects a random clip. Omit `reference`, set `enabled` to false or set `ref_prob` to zero for random playback only.
+- Clip names must be unique. Video names select keys in `video_files`. Start times are seconds from the first
+  source frame, rounded to the nearest frame. Every reference must fit the configured clip duration.
+- The launcher saves each shuffle, the current position and a history of displayed clips in `state.json`
+  under `video_reference`. The first visible frame counts once, even if playback stops early. A failed seek
+  before onset leaves the clip next in the sequence.
+- The block's `reference_info` records the starting order and position, then `ref_set` and `num_shown` at block end.
+  Check `reference_clip` in the message log and `reference_clip_name`, `reference_video_name` and
+  `reference_shown` in the behavior log.
 
 Screen Selection
 ----------------
@@ -1257,7 +1291,7 @@ Connection and protocol:
   Disable the serial login console/getty on that device and ensure the task user has serial-port access.
   If the tracker Pi also uses its 3-pin connector, set its `transport.uart_device` to `/dev/ttyAMA10` too.
 - Use `uart.baud: 460800`, raw 8-N-1 without flow control, matching the tracker. `uart.poll_rate_hz` defaults
-  to 100; this is a request/response protocol, not an unsolicited byte stream. Each exchange consists of a
+  to 125; this is a request/response protocol, not an unsolicited byte stream. Each exchange consists of a
   64-byte command and 64-byte status with CRC-32C and echoed command sequence.
 - `uart.manage_tracking: true` sends an acknowledged tracking start on entry and STOP_TRACKING on exit.
   `eye_tracking.record_video: false` starts live gaze and saves eye measurements without
@@ -1451,9 +1485,9 @@ presentation tasks. Explicit `eye_tracking.uart` and `eye_tracking.filter` setti
 is independent of `raspi`, which controls reward hardware. Saved UART settings include `simulate`; override
 it to `false` when switching a simulated calibration to hardware, and recalibrate on the rig.
 
-The checked-in configs enable eye video only in `csc2/yuri_af_ephys_20261118.json`
-and `video/play_video_config.json`. All other eye-tracked configs, including
-`video/play_video_5min_config.json`, disable eye video while retaining eye measurements.
+The checked-in configs enable eye video only in `csc2/af_ephys_20261218.json`
+and `video/play_video_config.json`. The five-minute variant, `video/play_video_5min_config.json`,
+disables both eye tracking and eye video.
 
 Tasks with an experimenter preview show a blue gaze marker in the subject-oriented scene, including video.
 Invalid, stale and offscreen gaze is hidden. The two sequence tasks currently have no experimenter preview,
@@ -1478,7 +1512,7 @@ alongside `event_log.tsv` and `behavior_log.tsv`, for example:
 Standalone runs put it in their usual session directory. Disabled eye tracking creates no eye CSV.
 
 Recording is driven by **new camera measurements**, independently of screen flips, reward waits,
-or the experimenter preview. UART polling remains **100 Hz** for the expected roughly **50 Hz** eye-position
+or the experimenter preview. UART polling defaults to **125 Hz** for the expected roughly **50 Hz** eye-position
 stream. The existing protocol returns the latest measurement in response to a request; it has no push stream,
 so acquisition still polls on its own worker. Duplicate responses never create additional CSV rows or update
 smoothing. The acquisition worker captures `perf_counter_ns()` immediately after receiving a decoded status,
@@ -1619,6 +1653,15 @@ button. Click it, or focus it with Tab and press Enter, to edit
 `fixation_window_radius` in pixels. Confirmed edits take effect at the next trial
 for both gaze detection and the grey outlines. The existing `live_setting` message
 logs record the initial value, confirmations, and applied changes.
+The preview checks that options can fit at the new separation before accepting a radius edit.
+
+In sequential active foraging the gate needs at least two distinct camera observations.
+After acceptance it keeps checking the target through the remaining dot interval and
+the image. A confirmed loss aborts the attempt without reward, logs `fixation_broken`
+and clears a visible image at the next possible refresh. During the existing gap before
+the next dot or choice, a delayed observation can still invalidate the image if it
+predates offset. Gaze is free to leave after offset. Check offline eye records for
+late samples that arrived after the next cue.
 
 In sequential mode, `require_saccade_to_all_options` defaults to `true`: every dot
 requires gaze arrival before its saccade deadline and accepted fixation before revealing
@@ -1640,15 +1683,21 @@ With `is_memory=true`, the stimulus timer starts with the first revealed option 
 the minimum ISI, followed by dot-only choice.
 
 `choice_delay` adds a delay in seconds between the final stimulus offset and the
-choice period in sequential or memory modes. Omitted, `null` (`None` in Python),
-and `0` all mean no delay and no extra display flip. Positive delays use the nearest
-whole number of display frames; for example, `0.066` is four frames (about 66.7 ms)
+choice period in sequential or memory modes. Use a single value or a nonempty
+list of finite, nonnegative values. The task samples a list entry uniformly with
+replacement on each attempt, independently of stimulus and placement draws.
+The ephys list `[0.15, 0.3, 0.45]` gives 400, 550 or 700 ms from second image
+onset to the choice cue at 60 Hz. The behavior row records the draw in
+`choice_delay_s`. Measure realized delays from the flip timestamps.
+Omitted, `null` and `0` all mean no delay and no extra display flip.
+Positive delays use the nearest whole number of display frames.
+For example, `0.066` is four frames (about 66.7 ms)
 at 60 Hz. During the delay, option images are hidden, existing location dots remain,
 and any required initiation-cue hold stays active. The choice tone and the full
 `choice_time` window begin together on the subsequent choice flip. The delay onset
 is logged as `choice_delay_start`, alongside any option-offset events. It does not
 apply to simultaneous non-memory trials, where presentation and choice share one
-window. `--choice_delay SECONDS` overrides the JSON value.
+window. `--choice_delay 0.15 0.3 0.45` overrides the JSON value.
 
 In every active-foraging mode, an option touch is eligible only after at least one option image has
 actually flipped onto the subject display in that trial. Fixation acceptance alone does not unlock
@@ -1723,7 +1772,17 @@ are inactive. A non-null `stim_range_radius` instead defines an exclusion disk a
 cue: every option/dot center must be at least that many pixels from the cue center. `null` or zero
 means no exclusion; negative or non-finite values are rejected. With initiation disabled, the reference
 is screen center. A disk that covers the entire allowed rectangle raises a configuration error.
-Sampling is uniform in area over the remaining region, subject to hit-box separation.
+Sampling is uniform in area over the remaining region, subject to separation.
+
+Gaze-gated active foraging requires center distances greater than both twice the
+longest touch-box edge and the current fixation radius. For 180 px images and a
+1.25× touch scale, this gives 450 px at the default 300 px fixation radius.
+The 400 px initiation-cue exclusion remains separate. The task logs the applied
+threshold in `min_center_distance_px`. Fixation windows can overlap at the edges,
+but neither option center can satisfy the other gate. For two uniform options, a
+spacing violation discards the entire pair. Every allowed pair has equal density
+and neither point is pushed to an exclusion boundary. A location with more room
+for a partner can occur more often in the marginal distribution.
 
 In circle mode, `center_point` uses PsychoPy-style centered pixel coordinates in the participant's view: `[0, 0]` is screen center, positive X is right, and positive Y is up. `[-500, -500]` therefore means 500 pixels left and down from screen center. `null` also means `[0, 0]`. The task uses these coordinates directly for placement, touch/fixation tests and logging; the display
 adapter alone maps them to the native framebuffer for rendering.
@@ -1795,8 +1854,9 @@ Active-foraging block settings
 record `hold_max_break_s`, `hold_confirmation_window_s`, and `hold_hitbox_scale` for analysis.
 The thresholds bound software tolerance; their effect on false positives and false negatives
 still needs observation on the rig. In active foraging, the normal
-outcome interval without pump pulses precedes the full inter-trial interval. When a fixation cross is enabled, it is white
-before and after choice and black while the choice window is open.
+outcome interval without pump pulses precedes the full inter-trial interval.
+Active foraging has no fixation cross. Legacy `fixation_size` values are ignored.
+Initiation cues, option dots and the experimenter gaze outlines remain available.
 
 Active foraging and match-to-cue also accept `"choice_period_idicator_tone": true`
 (default `false`; the spelling shown is the config key). This produces a 50 ms pulse
@@ -1842,6 +1902,52 @@ from either map, or resolves to an empty/non-string path, the task exits with an
 When the experiment manager launches the task, its generated block config supplies the selected full subject name,
 so the subject keys in these maps must match the names in the launch config's `subjects` object.
 
+Active Foraging Reference Options
+--------------------------------
+The December ephys config (`config_files/csc2/af_ephys_20261218.json`) uses an 8% probability per trial attempt
+and 58 reference shape–color pairs. Each environment has a high-ending and a low-ending line on each axis.
+Six lines use 6–7 consecutive pairs and both shape-high lines use 9. Every endpoint is inside a complete
+5 × 5 neighborhood at its target reward level. Across environments, the absolute Pearson correlation along
+each line is at most 0.190 after Gaussian smoothing with σ = 0.75 bins on both circular axes.
+[Reference CSV](task/resources/csc2/reference.csv) · [Expanded-grid reference CSV](task/resources/csc2/expanded_reference.csv)
+
+```json
+{
+  "reference": {
+    "enabled": true,
+    "ref_prob": 0.08,
+    "definition": "./task/resources/csc2/reference.csv",
+    "luminance_levels": [8]
+  }
+}
+```
+
+- Each attempt independently replaces option 1 with probability `reference.ref_prob` (0 to 1). The number
+  shown varies by block. Disabled or missing `reference.enabled`, or a probability of zero, preserves the original
+  frequency map and reference position.
+- The launcher reshuffles the CSV each cycle. Each definition has its own history and position in
+  `state.json` under `active_foraging_reference`. Shape and color indices are zero-based.
+- `reference.luminance_levels` optionally limits reference options to a non-empty list of zero-based palette
+  indices. The task samples uniformly from the distinct allowed indices and preloads one image per reference
+  row per block. When omitted, references use the same luminance choices as ordinary options.
+- Top-level `use_luminance_levels` limits ordinary active-foraging options to the listed zero-based palette
+  indices. For example, `"use_luminance_levels": [5]` selects the middle luminance of the 11-level CSC2
+  palettes. Omit the field to use the full palette. An explicit `reference.luminance_levels` takes
+  precedence for references.
+- Only a visible reference advances the sequence, even if no choice follows. If fixation or hold fails before
+  onset, the next attempt gets a fresh draw. The unseen row stays next in the sequence.
+- When all options appear, references occupy an expected `ref_prob / num_afc` of option slots (4% here).
+  The correction accounts for sampling without replacement and duplicate swaps. Pairs already at or above
+  their target from references alone receive zero ordinary weight. Other targets scale proportionally.
+- At setup, `active_foraging_reference.frequency_correction` caches weights and expected frequencies at
+  index `shape_index * n_colors + color_index`. Changes to either input file, grid dimensions, `num_afc` or
+  `ref_prob` trigger recalculation. The correction operates on base pairs and can be reused when luminance
+  settings or block length change.
+- In the block's `config.json`, `reference_info` records the starting shuffle, position and weights. At block end
+  it records the displayed rows in order as `ref_set` and their count as `num_shown`. Rewards and logs follow
+  the displayed stimuli. Look for `reference_option` in the message log and `is_catch_trial` and
+  `reference_set_id` in the behavior log.
+
 Active Foraging Color TSV
 -------------------------
 `active_foraging` expects `colors_tsv` to be a tab-delimited file with four columns: `id`, `r`, `g`, `b` (column name case is flexible, for example `ID R G B` also works).
@@ -1849,7 +1955,8 @@ Active Foraging Color TSV
 - Include a header row.
 - The first data row is treated as the background gray and is not used as a selectable stimulus color.
 - Every later row is one displayable color definition with a unique integer ID and integer RGB values.
-- Row order matters. After the background row, colors must be ordered by luminance groups: all `n_colors` base colors for luminance level 1, then all `n_colors` base colors for luminance level 2, and so on.
+- Row order matters. After the background row, list all `n_colors` base colors for luminance index 0,
+  then all `n_colors` base colors for index 1, and continue in that order.
 - The number of non-background color rows must equal `n_colors * n_lum_levels`.
 
 Example:
@@ -1938,7 +2045,7 @@ All tasks in this repository must support loading a JSON configuration file as a
 - `seed` (int, optional): random seed
 - `fullscreen` (bool, optional)
 - `win_size` (array of 2 ints, optional)
-- `fixation_size` (int, optional)
+- `fixation_size` (int, optional, ignored by active foraging)
 - `image_size` (array of 2 ints, optional)
 - `placement_distribution` (`"circle"` or `"uniform"`, optional): active-foraging and match-to-cue option placement; default `"circle"` preserves existing behavior
 - `center_point` (array of 2 ints or null, optional): AFC-style stimulus circle center in participant-centered pixels (X right, Y up; null means `[0, 0]`)
@@ -2113,8 +2220,38 @@ The settings message identifies disabled eye tracking; no measured fixation or
 acquisition-dot events are emitted.
 
 RSVP uses the same shape/color sampler, SVG renderer and TSV ordering as active
-foraging. Base shape/color pairs are uniform, and luminance is independently
-uniform across `n_lum_levels`. Sampling is with replacement across presentations.
+foraging. The December ephys config uses 250 ms of image and 250 ms of grey.
+An uninterrupted 500-image stream takes 250 seconds including the last gap.
+See the [timing review](analysis/csc2_ephys_20261218/README.md) for the differences
+in gaze, timing and reward between the two contexts.
+
+**Replaying active foraging stimuli.** With `add_re_present_stimuli=true` in the
+active config (or launcher state), the experiment manager adds one zero-based
+`[shape, color, lum]` entry per actual image onset to
+`active_foraging_re_presentation_set` in `state.json` at block close. Repeats
+retain their frequency. Shortened presentations count as shown, while skipped
+options and items waiting in the preload buffer do not. No state file is written
+in the display loop.
+
+The manager copies the pending list into the RSVP block config. Each newly
+prepared trial draws a random remaining entry without replacement with probability
+`re_presentation_prob` (0.5 for ephys, default 0). Replay uses the recorded luminance index
+even when it is outside RSVP's `use_luminance_levels`. Fresh draws, including fallbacks,
+sample uniformly with replacement across shapes, colors and the distinct zero-based
+luminance indices in `use_luminance_levels`. Omit the field to draw from all levels.
+An absent, empty or depleted
+pool triggers a warning in `message_log.tsv` and uniform sampling continues.
+With 240 available entries in a 500-image block, replay can account for at most
+48% of completed images. Unused entries carry forward.
+
+The behavior fields `is_re_presentation` and `re_presentation_index` identify
+the source and zero-based position in the saved pool. Interrupted replays return
+to the end of the queue. Only completed replays are removed from experiment state
+at block close. The block config records counts in `re_presentation_info`.
+For newly recorded pools, the launcher checks that the ordered palette, grid
+and shape table match before adding or replaying saved options. Older pools
+recorded without palette information are checked by index bounds. Use matching
+rendering settings across tasks.
 The first color TSV row supplies the background grey and is excluded from the
 stimulus palette. `seed` makes the sequence reproducible.
 
@@ -2177,7 +2314,12 @@ erased by looking back before the next presentation poll.
 
 RSVP tolerates tracker-marked blinks for `fixation_blink_tolerance_s` (default
 0.3 seconds; zero disables the allowance) after fixation has been acquired.
-A stimulus already on screen finishes at its scheduled offset. If the next
+A stimulus already on screen finishes at its scheduled offset. Any tracker-marked
+blink overlapping the image makes that attempt incomplete (`outcome=blink`,
+`completed=0`). Its prepared texture returns to the end of the queue without
+an extra flip, new render or timeout. A blink confined to grey leaves the preceding
+image valid. The task checks delayed gaze reports within the existing grey interval,
+reserving two refreshes for the next draw. If the next
 stimulus is due while blinking, grey remains on screen until fresh gaze returns
 inside the fixation window. Presentation then resumes with full stimulus and
 ITI durations, without a new acquisition dwell or acquisition reward. Automatic
@@ -2205,8 +2347,8 @@ RSVP follows the active-foraging log split and naming conventions:
 - `event_log.tsv`: `option_1_dot` (1001), `option_1_on` (1101), and
   `option_1_off` (1201) use the shared option-event templates. On/off events
   carry flip submission and realized timestamps, with requested stimulus
-  duration on the onset. `inter_trial_interval` (5) starts at a completed
-  stimulus's offset. An interrupted stimulus instead shares its offset flip
+  duration on the onset. `inter_trial_interval` (5) starts at scheduled offset,
+  including for a tolerated blink. A stimulus cut short by a break or touch shares its offset flip
   with `timeout_interval` (4), without a spurious ITI or extra blank flip.
   Fixation acceptance/loss, screen touches, pump edges, block context and
   synchronization events retain their shared names. Acquisition cues, accepted

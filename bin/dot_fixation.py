@@ -16,6 +16,8 @@ FIXATION_UNAVAILABLE = object()
 FIXATION_BLINK = object()
 FIXATION_ACCEPT_FRACTION = 1.0 - 1e-6
 FIXATION_RADIUS_EPSILON_PX = 1e-9
+# More than a second of alternating blink/valid observations at 50 Hz.
+_BLINK_HISTORY_SIZE = 32
 
 
 def _positive_setting(value, name):
@@ -89,9 +91,12 @@ class DotFixationGate:
         self._last_accepted_sample_s = None
         self._last_state = None
         self._sustained = sustained
+        self._confirmed_windows = set()
         self._accepted_index = None
         self._break_latched = False
         self._blink_started_s = None
+        self._blink_periods = ()
+        self.last_sample_perf_s = None
         self.break_perf_s = None
 
     def start(self, positions, *, screen_size, onset_perf_s):
@@ -114,9 +119,12 @@ class DotFixationGate:
             self._first_entry_perf_s = None
             self._last_accepted_sample_s = None
             self._last_state = None
+            self._confirmed_windows.clear()
             self._accepted_index = None
             self._break_latched = False
             self._blink_started_s = None
+            self._blink_periods = ()
+            self.last_sample_perf_s = None
             self.break_perf_s = None
             self._recalibrated_targets.clear()
             self.recalibration.reset_history()
@@ -128,6 +136,14 @@ class DotFixationGate:
                 return
             previous = self._last_state
             self._last_state = state
+            # Publish immutable snapshots only on blink transitions. Keep
+            # earlier intervals when a second blink starts just after offset.
+            periods = self._blink_periods
+            if periods and periods[-1][1] is None:
+                if state.valid:
+                    self._blink_periods = periods[:-1] + ((periods[-1][0], state.timestamp_perf_s),)
+            elif not state.valid and state.rejection_reason == "blink":
+                self._blink_periods = (periods + ((state.timestamp_perf_s, None),))[-_BLINK_HISTORY_SIZE:]
             if self._automatic_recalibration:
                 self.recalibration.observe(state)
             self._calibration = self.recalibration.calibration
@@ -137,6 +153,16 @@ class DotFixationGate:
                 )
                 if state.valid else None
             )
+            if self._sustained:
+                same_sample = previous is not None and (
+                    state.session_id, state.frame_sequence, state.camera_time_ns,
+                ) == (previous.session_id, previous.frame_sequence, previous.camera_time_ns)
+                continuous = previous is not None and state.session_id == previous.session_id and (
+                    state.timestamp_perf_s == previous.timestamp_perf_s if same_sample else
+                    0 < state.timestamp_perf_s - previous.timestamp_perf_s <= self._max_gap_s
+                )
+                if not continuous:
+                    self._confirmed_windows.clear()
             if self._sustained and self._accepted_index is not None:
                 # Dwell is required only to acquire fixation. Camera samples
                 # arrive behind the presentation clock: rechecking a rolling
@@ -145,13 +171,6 @@ class DotFixationGate:
                 in_window = position is not None and math.dist(
                     position, self._targets[self._accepted_index - 1],
                 ) <= self.fixation_window_radius + FIXATION_RADIUS_EPSILON_PX
-                same_sample = previous is not None and (
-                    state.session_id, state.frame_sequence, state.camera_time_ns,
-                ) == (previous.session_id, previous.frame_sequence, previous.camera_time_ns)
-                continuous = previous is not None and state.session_id == previous.session_id and (
-                    state.timestamp_perf_s == previous.timestamp_perf_s if same_sample else
-                    0 < state.timestamp_perf_s - previous.timestamp_perf_s <= self._max_gap_s
-                )
                 blink = (not state.valid and state.rejection_reason == "blink"
                          and self.blink_tolerance_s > 0)
                 if blink and self._blink_started_s is None:
@@ -168,6 +187,7 @@ class DotFixationGate:
                     self._break_latched = True
                 if in_window:
                     self._blink_started_s = None
+                self.last_sample_perf_s = state.timestamp_perf_s
                 return
             for target, window in zip(self._targets, self._windows):
                 in_window = position is not None and math.dist(
@@ -176,9 +196,26 @@ class DotFixationGate:
                 if in_window:
                     if self._first_entry_perf_s is None:
                         self._first_entry_perf_s = state.timestamp_perf_s
+                    # Require two distinct observations for sustained gaze.
+                    # A short dwell can prune the first sample on update.
+                    if self._sustained and continuous and not same_sample and window.history:
+                        self._confirmed_windows.add(window)
                     window.update(state, True)
                 else:
+                    self._confirmed_windows.discard(window)
                     window.clear()
+            self.last_sample_perf_s = state.timestamp_perf_s
+
+    def blink_overlaps(self, start_s, end_s):
+        """Check [start_s, end_s) against recent blinks, without waiting on acquisition.
+
+        A blink lasts through its first valid return. Preserve history through
+        stop() so the last exposure can still be classified before next start().
+        """
+        return any(
+            onset < end_s and (recovery is None or recovery > start_s)
+            for onset, recovery in self._blink_periods
+        )
 
     def try_set_window_radius(self, radius, *, now_s):
         """Apply a live radius without waiting for eye acquisition.
@@ -214,6 +251,7 @@ class DotFixationGate:
                         self.break_perf_s = now_s
                         self._break_latched = True
                 else:
+                    self._confirmed_windows.discard(window)
                     window.clear()
             if self._accepted_index is None:
                 self._first_entry_perf_s = None
@@ -275,6 +313,8 @@ class DotFixationGate:
                 return None
             for index, window in enumerate(self._windows, start=1):
                 if window.accepts(now_s=now_s):
+                    if self._sustained and window not in self._confirmed_windows:
+                        continue
                     self._accepted_index = index
                     self._last_accepted_sample_s = window.history[-1][0]
                     if self._automatic_recalibration and index not in self._recalibrated_targets:
@@ -308,6 +348,7 @@ class DotFixationGate:
             self._last_accepted_sample_s = None
             self._accepted_index = None
             self._last_state = None
+            self._confirmed_windows.clear()
             self._break_latched = False
             self._blink_started_s = None
             self.break_perf_s = None

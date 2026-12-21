@@ -67,37 +67,21 @@
             }
         },
         "CSC2": {
-            "classic_eyetrack": {
+            "af_train_no_eye": {
                 "launch": "task/active_foraging.py",
-                "config": "config_files/csc2/af_classic_eyetrack_20261106.json"
-            }, 
-            "seq_mem": {
-                "launch": "task/active_foraging.py",
-                "config": "config_files/csc2/yuri_rigtrain_seq_mem_20260908.json"
+                "config": "config_files/csc2/af_hold_no_eye_20261218.json"
             },
-            "memory": {
+            "af_train": {
                 "launch": "task/active_foraging.py",
-                "config": "config_files/csc2/yuri_rigtrain_no_seq_mem_20260803.json"
-            },
-            "headfix_train": {
-                "launch": "task/active_foraging.py",
-                "config": "config_files/csc2/yuri_headfix_train_noseq_nomem_20260930.json"
-            },
-            "headfix_train_hold": {
-                "launch": "task/active_foraging.py",
-                "config": "config_files/csc2/yuri_headfix_train_seq_mem_hold_20261109.json"
-            },
-            "headfix_train_hold_saccade": {
-                "launch": "task/active_foraging.py",
-                "config": "config_files/csc2/yuri_headfix_train_seq_mem_hold_saccade_20261111.json"
+                "config": "config_files/csc2/af_train_20261218.json"
             },
             "RSVP": {
                 "launch": "task/rsvp.py",
                 "config": "config_files/csc2/ephys_rsvp_fixation.json"
             },
-            "ephys_hold_and_saccade_seq": {
+            "af_ephys": {
                 "launch": "task/active_foraging.py",
-                "config": "config_files/csc2/yuri_af_ephys_20261118.json"
+                "config": "config_files/csc2/af_ephys_20261218.json"
             }
             
         },
@@ -129,9 +113,9 @@
                     "task/play_video.py"
                 ],
                 "config": [
-                    "config_files/csc2/yuri_af_ephys_20261118.json",
+                    "config_files/csc2/af_ephys_20261218.json",
                     "config_files/csc2/ephys_rsvp_fixation.json",
-                    "config_files/csc2/yuri_af_ephys_20261118.json",
+                    "config_files/csc2/af_ephys_20261218.json",
                     "config_files/csc2/ephys_rsvp_fixation.json",
                     "config_files/video/play_video_config.json"
 

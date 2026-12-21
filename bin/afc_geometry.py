@@ -149,65 +149,6 @@ def assert_non_overlapping_positions(
         placed_px.append(position_px)
 
 
-def _sample_non_overlapping_circle_positions(
-    count: int,
-    center_px: Tuple[float, float],
-    radius_px: float,
-    stim_size: Tuple[int, int],
-    *,
-    valid_arcs: Tuple[Tuple[float, float], ...],
-    rng: random.Random,
-    max_attempts: int = 2000,
-) -> List[Tuple[float, float]]:
-    positions_px: List[Tuple[float, float]] = []
-    total_length = sum(stop - start for start, stop in valid_arcs)
-    attempts = 0
-    while len(positions_px) < count and attempts < max_attempts:
-        attempts += 1
-        angle = _sample_arc_angle(valid_arcs, total_length, rng)
-        candidate_px = _circle_point(center_px, radius_px, angle)
-        if not _has_overlap(candidate_px, positions_px, stim_size):
-            positions_px.append(candidate_px)
-    if len(positions_px) < count:
-        raise RuntimeError(f"Could not place {count} non-overlapping stimuli on the valid stimulus circle arcs")
-    return positions_px
-
-
-def _sample_non_overlapping_uniform_positions(
-    count: int,
-    center_bounds: Tuple[float, float, float, float],
-    stim_size: Tuple[float, float],
-    *,
-    rng: random.Random,
-    max_attempts: int = 2000,
-    exclusion_center=None,
-    exclusion_radius=0.0,
-) -> List[Tuple[float, float]]:
-    """Sample the full safe rectangle, rejecting collisions with earlier items.
-
-    Each proposal is uniform in area. Rejection conditions the draw on the
-    cue exclusion disk and separation from earlier hit boxes.
-    """
-    left, bottom, right, top = center_bounds
-    positions_px: List[Tuple[float, float]] = []
-    exclusion_radius_squared = exclusion_radius * exclusion_radius
-    for _ in range(max_attempts):
-        candidate = (rng.uniform(left, right), rng.uniform(bottom, top))
-        if exclusion_center is not None and (
-            (candidate[0] - exclusion_center[0]) ** 2
-            + (candidate[1] - exclusion_center[1]) ** 2
-        ) < exclusion_radius_squared:
-            continue
-        if not _has_overlap(candidate, positions_px, stim_size):
-            positions_px.append(candidate)
-            if len(positions_px) == count:
-                return positions_px
-    raise RuntimeError(
-        f"Could not place {count} non-overlapping stimuli in the uniform placement area; "
-        "reduce num_afc, image_size, hit-box size, display_margin, or the exclusion radius"
-    )
-
-
 @dataclass(frozen=True)
 class AFCPlacement:
     """Screen-safe geometry prepared once and sampled for successive trials."""
@@ -225,30 +166,113 @@ class AFCPlacement:
     exclusion_center: Optional[Tuple[float, float]] = None
     exclusion_radius: float = 0.0
 
-    def sample(self, *, rng=None, max_attempts=2000):
-        if self.placement_distribution == "uniform":
-            sampled_positions_px = _sample_non_overlapping_uniform_positions(
-                self.num_afc,
-                self.center_bounds,
-                self.separation_size or self.stim_size,
-                rng=rng if rng is not None else random,
-                exclusion_center=self.exclusion_center,
-                exclusion_radius=self.exclusion_radius,
-                max_attempts=max_attempts,
+    def gaze_spacing_px(self, radius: float) -> float:
+        """Minimum gaze-gated spacing, using the longest touch-box edge."""
+        return max(float(radius), 2.0 * max(self.separation_size or self.stim_size))
+
+    def validate_gaze_radius(self, radius: float) -> None:
+        """Check feasibility before a block or edit, outside trial timing."""
+        spacing = self.gaze_spacing_px(radius)
+        rng = random.Random(0)
+        try:
+            # A single lucky proposal can admit a sparse layout that later
+            # exhausts the per-trial budget. Test several with headroom.
+            for _ in range(1 if self.fixed_positions_px else 8):
+                self.sample(min_center_distance_px=spacing, rng=rng, max_attempts=250)
+        except (ValueError, RuntimeError) as exc:
+            raise ValueError(f"Cannot fit options reliably with a {radius:g} px fixation radius") from exc
+
+    def _center_clearance(self, distance: float) -> float:
+        if (isinstance(distance, bool) or not isinstance(distance, (int, float))
+                or not math.isfinite(distance) or distance < 0):
+            raise ValueError("min_center_distance_px must be a finite non-negative number")
+        if not distance or self.num_afc == 1:
+            return 0.0
+
+        # The fixation gate accepts points at the boundary plus epsilon.
+        # Allow for both windows, including when testing tangency.
+        from .dot_fixation import FIXATION_RADIUS_EPSILON_PX
+
+        clearance = distance + 2 * FIXATION_RADIUS_EPSILON_PX
+        if self.fixed_positions_px is not None:
+            for i, p in enumerate(self.fixed_positions_px):
+                if any(math.dist(p, q) <= clearance for q in self.fixed_positions_px[:i]):
+                    raise ValueError(
+                        f"Fixed positions violate min_center_distance_px={distance:g}. "
+                        "Reduce the fixation radius or increase the circle radius."
+                    )
+            return clearance
+
+        left, bottom, right, top = self.center_bounds
+        upper_bound = math.hypot(right - left, top - bottom)
+        if self.radius_px is not None:
+            # At least one adjacent pair subtends at most 2*pi/n on a circle.
+            upper_bound = min(upper_bound, 2 * self.radius_px * math.sin(math.pi / self.num_afc))
+        if clearance >= upper_bound:
+            raise ValueError(
+                f"Cannot place {self.num_afc} options with min_center_distance_px={distance:g}. "
+                f"The closest pair can be at most {upper_bound:g} px apart. "
+                "Reduce the fixation radius or increase the placement area."
             )
-        elif self.fixed_positions_px is not None:
-            sampled_positions_px = list(self.fixed_positions_px)
+        return clearance
+
+    def sample(self, *, rng=None, max_attempts=2000, min_center_distance_px=0.0) -> List[Tuple[float, float]]:
+        """Keep hit boxes separate and optionally enforce a strict center distance.
+
+        The distance is in participant pixels and can change at each trial.
+        For two uniform options, draw each center independently in the safe
+        region and reject the entire pair on conflict. This gives equal density
+        over valid ordered pairs without moving either point to a boundary.
+        Zero preserves the original draw order and hit-box-only checks.
+        """
+        clearance = self._center_clearance(min_center_distance_px)
+        if self.fixed_positions_px is not None:
+            return list(self.fixed_positions_px)
+
+        rng = rng if rng is not None else random
+        uniform = self.placement_distribution == "uniform"
+        if uniform:
+            left, bottom, right, top = self.center_bounds
+            exclusion_radius_squared = self.exclusion_radius * self.exclusion_radius
         else:
-            sampled_positions_px = _sample_non_overlapping_circle_positions(
-                self.num_afc,
-                self.center_px,
-                self.radius_px,
-                self.separation_size or self.stim_size,
-                valid_arcs=self.valid_arcs,
-                rng=rng if rng is not None else random,
-                max_attempts=max_attempts,
-            )
-        return sampled_positions_px
+            total_length = sum(stop - start for start, stop in self.valid_arcs)
+        size = self.separation_size or self.stim_size
+        positions = []
+        blocked = 0
+        for _ in range(max_attempts):
+            if uniform:
+                candidate = (rng.uniform(left, right), rng.uniform(bottom, top))
+                if self.exclusion_center is not None and (
+                    (candidate[0] - self.exclusion_center[0]) ** 2
+                    + (candidate[1] - self.exclusion_center[1]) ** 2
+                ) < exclusion_radius_squared:
+                    continue
+            else:
+                angle = _sample_arc_angle(self.valid_arcs, total_length, rng)
+                candidate = _circle_point(self.center_px, self.radius_px, angle)
+
+            if _has_overlap(candidate, positions, size) or (
+                clearance and any(math.dist(candidate, p) <= clearance for p in positions)
+            ):
+                # Redraw a rejected pair together to avoid favoring option 1
+                # near the center. For larger sets, restart a stranded layout
+                # after repeated rejections without resetting the total budget.
+                blocked += 1
+                if clearance and (self.num_afc == 2 or blocked >= 32):
+                    positions.clear()
+                    blocked = 0
+                continue
+            positions.append(candidate)
+            blocked = 0
+            if len(positions) == self.num_afc:
+                return positions
+
+        region = "in the uniform placement area" if uniform else "on the valid stimulus circle arcs"
+        raise RuntimeError(
+            f"Could not place {self.num_afc} non-overlapping stimuli {region} in {max_attempts} attempts "
+            f"with min_center_distance_px={min_center_distance_px:g}. "
+            "Check option count, fixation radius, hit-box size, margins and cue exclusion."
+        )
 
 
 def prepare_afc_placement(

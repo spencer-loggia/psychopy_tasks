@@ -15,6 +15,17 @@ StimulusKey = Tuple[int, Optional[int]]
 StimulusMeta = Tuple[int, Optional[int], Optional[int]]
 
 
+def validate_luminance_levels(levels, n_lum_levels: int, *, field: str) -> tuple[int, ...]:
+    """Keep the distinct, zero-based palette rows in config order."""
+    if (not isinstance(levels, list) or not levels
+            or any(type(level) is not int or not 0 <= level < n_lum_levels for level in levels)):
+        raise ValueError(
+            f"{field} must be a non-empty list of zero-based integer indices "
+            f"from 0 to {n_lum_levels - 1}"
+        )
+    return tuple(dict.fromkeys(levels))
+
+
 @dataclass(frozen=True)
 class AFCStimulusSpace:
     bg: Tuple[int, int, int]
@@ -180,7 +191,9 @@ def stimulus_from_storage_key(value: str) -> StimulusKey:
     return int(shape_token), None if color_token == "none" else int(color_token)
 
 
-def generate_sampled_trial(trial_idx: int, config: dict) -> dict:
+def generate_sampled_trial(
+    trial_idx: int, config: dict, *, forced_option: Optional[Tuple[int, int, int]] = None,
+) -> dict:
     """
     Sample base shape/color pairs, then uniform luminance, and render a trial.
     Called by TrialBufferManager in a background process.
@@ -188,6 +201,7 @@ def generate_sampled_trial(trial_idx: int, config: dict) -> dict:
     Args:
         trial_idx: 1-based trial index
         config: Dictionary with all parameters needed for trial generation
+        forced_option: Exact zero-based shape, color and luminance for RSVP replay
 
     Returns:
         Dictionary with trial data including trial_options, trial_option_meta, and rendered stimuli
@@ -198,7 +212,9 @@ def generate_sampled_trial(trial_idx: int, config: dict) -> dict:
     color_id_matrix = np.array(config["color_id_matrix"], dtype=int)
     flat_probs = np.array(config["flat_probs"], dtype=float)
     num_afc = int(config["num_afc"])
-    n_lum_levels = int(config["n_lum_levels"])
+    luminance_levels = config.get("use_luminance_levels")
+    if luminance_levels is None:
+        luminance_levels = range(int(config["n_lum_levels"]))
     n_trials = int(config["n_trials"])
     image_size = tuple(config["image_size"])
     bg = tuple(config["bg"])
@@ -219,19 +235,23 @@ def generate_sampled_trial(trial_idx: int, config: dict) -> dict:
     if n_trials > 0 and trial_idx > n_trials:
         return {"type": "done"}
 
-    # Sample color-shape pairs for this trial
-    if total_nonzero >= num_afc:
-        picks = rng.choice(len(base_pairs), size=num_afc, replace=False, p=flat_probs)
+    if forced_option is not None:
+        if num_afc != 1:
+            raise ValueError("A forced option requires a single-stimulus trial")
+        # RSVP replay carries the luminance that was actually shown.
+        samples = [forced_option]
     else:
-        picks = rng.choice(len(base_pairs), size=num_afc, replace=True, p=flat_probs)
+        picks = rng.choice(len(base_pairs), size=num_afc, replace=total_nonzero < num_afc, p=flat_probs)
+        samples = [
+            (*base_pairs[int(i)], luminance_levels[int(rng.integers(0, len(luminance_levels)))])
+            for i in picks
+        ]
 
     trial_options: List[Tuple[int, int]] = []
     trial_option_meta: List[Tuple[int, int, int]] = []
     rendered: Dict[Tuple[int, int], np.ndarray] = {}
 
-    for i in picks:
-        shape_idx, color_idx = base_pairs[int(i)]
-        lum_idx = int(rng.integers(0, n_lum_levels))
+    for shape_idx, color_idx, lum_idx in samples:
         sid = int(shape_ids[shape_idx])
         cid = int(color_id_matrix[lum_idx, color_idx])
         pair = (sid, cid)

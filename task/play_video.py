@@ -1,11 +1,11 @@
-"""Play random fixed-duration clips from explicitly configured video files."""
+"""Play random or named reference clips from explicitly configured video files."""
 import argparse
 import math
 import random
 import sys
 import time
 from pathlib import Path
-from typing import Optional, Sequence, Tuple
+from typing import Mapping, Optional, Sequence, Tuple, Union
 
 from psychopy import event, logging as pylogging
 
@@ -30,10 +30,12 @@ from bin.sync_bar import SyncBarConfig
 from bin.logger import SessionLogBundle
 from bin.network_events import load_network_event_settings
 from bin.task_lifecycle import USER_EXIT_CODE
+from bin.video_references import VideoReferenceSchedule, plan_references
 from bin.video_playback import (
     SharedVideoFrameBuffer,
     center_crop_bounds,
     is_raspberry_pi,
+    plan_video_clip,
     plan_video_refresh_cadence,
     probe_video_stream,
     select_random_video_clip,
@@ -51,10 +53,10 @@ from bin.screen import (
 
 
 def parse_args():
-    parser = argparse.ArgumentParser(description="Play a random video stimulus")
+    parser = argparse.ArgumentParser(description="Play random or named reference video clips")
     parser.add_argument("--config", help="Path to JSON config file. CLI overrides config keys.")
     parser.add_argument("--video_files", nargs="+", default=None, help="Explicit paths to source video files")
-    parser.add_argument("--clip_duration_seconds", type=float, default=None, help="Duration of each randomly selected clip/trial")
+    parser.add_argument("--clip_duration_seconds", type=float, default=None, help="Duration of each clip/trial")
     parser.add_argument("--num_clips", type=int, default=None, help="Number of clips/trials to play")
     parser.add_argument("--seek_timeout_seconds", type=float, default=None, help="Maximum wait for a network source seek and first decoded frame")
     parser.add_argument("--output_dir", default=None, help="Directory to save logs")
@@ -80,7 +82,7 @@ def parse_args():
 
 
 def run_task(
-    video_files: Sequence[str],
+    video_files: Union[Sequence[str], Mapping[str, str]],
     clip_duration_seconds: Optional[float],
     output_dir: str,
     num_clips: int,
@@ -106,6 +108,8 @@ def run_task(
     eye_tracking_config=None,
     network_events_config=None,
     block_context_symbol=None,
+    reference=None,
+    reference_info=None,
 ):
     sync_pin = SyncBarConfig.from_mapping(sync_bar, sync_pin=sync_pin).sync_pin
     if isinstance(num_clips, bool) or not isinstance(num_clips, int) or num_clips <= 0:
@@ -137,6 +141,10 @@ def run_task(
                 "reward_interval and pump_pulse_time_seconds are required when raspi=true"
             )
 
+    reference_info = plan_references(dict(
+        video_files=video_files, reference=reference, reference_info=reference_info,
+        clip_duration_seconds=clip_duration_seconds, frame_rate=frame_rate, seed=seed,
+    ), None, Path.cwd())
     resolved_video_files = _resolve_video_files(video_files)
 
     video_streams = {}
@@ -149,6 +157,24 @@ def run_task(
             frame_rate=frame_rate, require_pi5_compatible=bool(raspi),
         )
         video_streams[video_path] = stream
+
+    # Validate every fixed start before opening the subject display, including
+    # clips which might not be drawn during this particular block.
+    references = None
+    reference_clips = {}
+    if reference_info:
+        references = VideoReferenceSchedule(reference_info)
+        named_sources = dict(zip(video_files, resolved_video_files))
+        for row in reference_info["permutation"]:
+            path = named_sources[row["video_name"]]
+            try:
+                clip = plan_video_clip(
+                    video_streams[path], clip_duration_seconds,
+                    start_time_s=row["start_time"], frame_rate=frame_rate,
+                )
+            except ValueError as exc:
+                raise ValueError(f"Invalid reference clip {row['clip_name']!r} in {path}: {exc}") from exc
+            reference_clips[row["clip_name"]] = path, clip
 
     win = None
     experimenter_preview = None
@@ -183,6 +209,7 @@ def run_task(
             "reward_interval",
             "source_video_path",
             "source_video_name",
+            *(["reference_clip_name", "reference_video_name", "reference_shown"] if references else []),
             "source_duration_seconds",
             "source_clip_start_seconds",
             "source_clip_end_seconds",
@@ -346,6 +373,11 @@ def run_task(
         behavior_logger.writerow(
             {
                 "trial_num": int(trial_num),
+                **({
+                    "reference_clip_name": reference_row["clip_name"] if reference_row else "",
+                    "reference_video_name": reference_row["video_name"] if reference_row else "",
+                    "reference_shown": int(reference_shown),
+                } if references else {}),
                 "pump_pulse_time": pump_pulse_time_seconds if pump_control is not None else "",
                 "reward_interval": reward_interval if pump_control is not None else "",
                 "source_video_path": str(
@@ -854,6 +886,14 @@ def run_task(
             publish_timing()
             return True
 
+        def _reference_onset(perf_s):
+            # Retain the first flip even if the decoder later fails. Defer
+            # reference logging and shuffle advancement until playback stops.
+            nonlocal reference_onset_s
+            reference_onset_s = perf_s
+            if experimenter_preview is not None:
+                experimenter_preview.mark_video_started(perf_s)
+
         while played_videos < num_clips:
             utils.service_sync_bar(win)
             if pump_control is not None:
@@ -868,14 +908,19 @@ def run_task(
                 stop_reason = "experimenter_exit"
                 msg_logger.log("WARN", "experimenter_exit_before_video")
                 break
-            chosen_video = selection_rng.choice(resolved_video_files)
+            reference_row = references.choose() if references else None
+            reference_onset_s = None
+            reference_shown = False
+            playback_info = None
+            if reference_row:
+                chosen_video, selected_clip = reference_clips[reference_row["clip_name"]]
+            else:
+                chosen_video = selection_rng.choice(resolved_video_files)
+                selected_clip = select_random_video_clip(
+                    video_streams[chosen_video], clip_duration_seconds,
+                    rng=selection_rng, frame_rate=frame_rate,
+                )
             chosen_stream = video_streams[chosen_video]
-            selected_clip = select_random_video_clip(
-                chosen_stream,
-                clip_duration_seconds,
-                rng=selection_rng,
-                frame_rate=frame_rate,
-            )
             if experimenter_preview is not None and frame_publisher is not None:
                 preview_crop_bounds = center_crop_bounds(
                     (
@@ -927,6 +972,7 @@ def run_task(
                         seek_timeout_s=seek_timeout_seconds,
                         decoder_ready_callback=_pin_main_for_playback,
                         video_onset_callback=(
+                            _reference_onset if reference_row else
                             experimenter_preview.mark_video_started
                             if experimenter_preview is not None
                             else None
@@ -937,6 +983,17 @@ def run_task(
                 finally:
                     # Keep future children off the reserved presentation core.
                     _stage_main_for_decoder()
+                    if reference_row:
+                        playback = playback_info or {}
+                        onset_ns = playback.get("start_flip_perf_ns")
+                        if onset_ns is None and reference_onset_s is not None:
+                            onset_ns = round(reference_onset_s * 1e9)
+                        reference_shown = onset_ns is not None or (playback.get("frames_presented") or 0) > 0
+                        if reference_shown:
+                            references.record_reveal(
+                                trial_num=played_videos + 1, onset_ns=onset_ns,
+                                selected_clip=selected_clip, message_logger=msg_logger,
+                            )
             except Exception as exc:
                 failure_reason = f"playback_error:{type(exc).__name__}"
                 msg_logger.log(
@@ -1072,6 +1129,8 @@ def main():
     try:
         stop_reason = run_task(
             block_context_symbol=cfg.get("block_context_symbol"),
+            reference=cfg.get("reference"),
+            reference_info=cfg.get("reference_info"),
             network_events_config=load_network_event_settings(cfg, config_path=args.config),
             eye_tracking_config=load_eye_tracking_settings(cfg),
             video_files=_get("video_files", []),

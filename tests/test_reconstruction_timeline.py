@@ -133,7 +133,13 @@ class TimelineTests(unittest.TestCase):
                            events=[(100, 'option_1_on', 1, {})])
         self.assertEqual(load_block(block).scenes[0].scene['stimuli'][0]['shape_index'], 2)
 
-    def test_explicit_null_disables_rsvp_cross_but_uses_af_default(self):
+    def test_logged_af_cross_removal_overrides_legacy_config(self):
+        messages = [(1, 'active_foraging_settings {"presentation":{"fixation_size":0}}'), *self.metadata()]
+        block = self.block(updates={'fixation_size': 32}, messages=messages,
+                           events=[(100, 'onset_cue_on', 1, {}), (200, 'choice_start', 1, {})])
+        self.assertTrue(all(s.scene['cross'] is None for s in load_block(block).scenes))
+
+    def test_explicit_null_disables_rsvp_cross_but_uses_historical_af_default(self):
         rsvp = self.block('rsvp', updates={'fixation_size': None},
                           events=[(100, 'option_1_dot', '', {})])
         self.assertIsNone(load_block(rsvp).scenes[0].scene['cross'])

@@ -1,27 +1,35 @@
 { 
   "config_name": "csc2_foraging_classic",
-  "subject": "test",
-  "n_colors": 36,
-  "n_shapes": 36, 
+  "subject": "Test",
+  "n_colors": 108,
+  "n_shapes": 108, 
   "n_lum_levels": 11,
-  "shapes_tsv": "./task/resources/csc2/shape_definitions.tsv",
-  "colors_tsv": "./task/resources/csc2/mt2_062026_amoledB_colors.tsv",
+  "shapes_tsv": "./task/resources/csc2/csc2_shapes_expanded/shape_definitions.tsv",
+  "colors_tsv": "./task/resources/csc2/amoledB_screen_color_expanded.tsv",
   "block_context_symbol": "A",
+  "add_re_present_stimuli": true,
 
   "freq_space_tsv": {
-    "Test": "./task/resources/csc2/freq_space_TY_uniform_mix_12x.csv",
-    "Yuri": "./task/resources/csc2/freq_space_TY_uniform_mix_12x.csv",
-    "Tina": "./task/resources/csc2/freq_space_TY_uniform_mix_12x.csv",
-    "Buzz": "./task/resources/csc2/freq_space_SB.csv",
-    "Sally": "./task/resources/csc2/freq_space_SB.csv"
+    "Test": "./task/resources/csc2/freq_space_TY_uniform_mix_12x_expanded.csv",
+    "Yuri": "./task/resources/csc2/freq_space_TY_uniform_mix_12x_expanded.csv",
+    "Tina": "./task/resources/csc2/freq_space_TY_uniform_mix_12x_expanded.csv",
+    "Buzz": "./task/resources/csc2/freq_space_SB_expanded.csv",
+    "Sally": "./task/resources/csc2/freq_space_SB_expanded.csv"
   },
   "reward_space_tsv": {
-    "Test": "./task/resources/csc2/reward_space_TY.csv",
-    "Yuri": "./task/resources/csc2/reward_space_TY.csv",
-    "Tina": "./task/resources/csc2/reward_space_TY.csv",
-    "Buzz": "./task/resources/csc2/reward_space_SB.csv",
-    "Sally": "./task/resources/csc2/reward_space_SB.csv"
+    "Test": "./task/resources/csc2/reward_space_TY_expanded.csv",
+    "Yuri": "./task/resources/csc2/reward_space_TY_expanded.csv",
+    "Tina": "./task/resources/csc2/reward_space_TY_expanded.csv",
+    "Buzz": "./task/resources/csc2/reward_space_SB_expanded.csv",
+    "Sally": "./task/resources/csc2/reward_space_SB_expanded.csv"
   },
+  "reference": {
+    "enabled": true,
+    "ref_prob": 0.08,
+    "definition": "./task/resources/csc2/expanded_reference.csv",
+    "luminance_levels": [5]
+  },
+
   "pump_delay_time": 0.0,
   "pump_pulse_time_seconds": 0.08,
   "inter_pump_interval": 0.1, 
@@ -54,7 +62,6 @@
   "n": 120,
 
   "fullscreen": true,
-  "fixation_size": 20,
   "dot_size": 40,
   "dot_color": [50, 50, 50],
   "init_dot_color": [50, 50, 50],
@@ -77,7 +84,7 @@
   "hold_cue_to_init_time_s": 0.1,
 
   "wait_for_saccade_on_dot": true,
-  "fixation_window_radius": 350,
+  "fixation_window_radius": 300,
   "fixation_criteria_s": 0.1,
   "saccade_wait_timeout_s": 2.0,
   "require_saccade_to_all_options": true,
@@ -88,7 +95,7 @@
   "num_afc": 2,
   "choice_time": 2.0,
   "isi": 0.15,
-  "choice_delay": 0.15,
+  "choice_delay": [0.15, 0.3, 0.45],
   "fixed_positions": false,
   "sequential": true,
   "is_memory": true,

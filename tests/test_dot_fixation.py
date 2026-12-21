@@ -163,6 +163,58 @@ class DotFixationGateTests(unittest.TestCase):
             gate.observe(state)
         self.assertIsNone(gate.status(now_s=1.1))
 
+    def test_sustained_acquisition_needs_distinct_samples_even_when_dwell_is_short(self):
+        for dwell in (0.1, 0.005):
+            with self.subTest(dwell=dwell):
+                gate = DotFixationGate(EyeTrackingSettings(), sustained=True,
+                                       fixation_criteria_s=dwell, fixation_window_radius=50)
+                gate.start([(0, 0)], screen_size=(800, 600), onset_perf_s=1)
+                self.feed(gate, 1000, 1000)
+                self.feed(gate, 1000, 1000)
+                self.assertIsNone(gate.status(now_s=1 + dwell))
+                # Simulate two distinct samples, even if the first is older
+                # than the rolling dwell by the time the second arrives.
+                self.feed(gate, 1110, 1110)
+                self.assertEqual(gate.status(now_s=1.11), 1)
+
+    def test_sustained_confirmation_expires_on_miss_or_gap(self):
+        for miss in (True, False):
+            with self.subTest(miss=miss):
+                gate = DotFixationGate(EyeTrackingSettings(), sustained=True,
+                                       fixation_criteria_s=0.1, fixation_window_radius=50)
+                gate.start([(0, 0)], screen_size=(800, 600), onset_perf_s=1)
+                self.feed(gate, 1000, 1010)
+                if miss:
+                    gate.observe(EyeTrackerState(timestamp_perf_s=1.02, valid=False))
+                restart = 1030 if miss else 1200
+                self.feed(gate, restart, restart)
+                self.assertIsNone(gate.status(now_s=restart / 1000 + 0.1))
+
+    def test_blink_overlap_survives_recovery_second_blink_and_stop_until_next_start(self):
+        gate = DotFixationGate(EyeTrackingSettings(), sustained=True, blink_tolerance_s=.3,
+                               fixation_criteria_s=.1, fixation_window_radius=50)
+        gate.start([(0, 0)], screen_size=(800, 600), onset_perf_s=1)
+        self.feed(gate)
+        self.assertEqual(gate.status(now_s=1.11), 1)
+        for ms in (1120, 1130):
+            gate.observe(EyeTrackerState(timestamp_perf_s=ms / 1000, frame_sequence=ms,
+                                         valid=False, rejection_reason="blink"))
+            self.assertTrue(gate.blink_overlaps(1.11, 1.13))
+            self.assertFalse(gate.blink_overlaps(1.1, 1.12))
+        self.feed(gate, 1140, 1160)
+        self.assertEqual(gate.status(now_s=1.16), 1)
+        gate.observe(EyeTrackerState(timestamp_perf_s=1.17, frame_sequence=1170,
+                                     valid=False, rejection_reason="blink"))
+        gate.stop()
+        with gate._lock:
+            self.assertTrue(gate.blink_overlaps(1.13, 1.15))
+            self.assertFalse(gate.blink_overlaps(1.14, 1.17))
+            self.assertTrue(gate.blink_overlaps(1.17, 1.18))
+        self.assertEqual(gate.last_sample_perf_s, 1.17)
+        gate.start([(0, 0)], screen_size=(800, 600), onset_perf_s=2)
+        self.assertFalse(gate.blink_overlaps(1, 3))
+        self.assertIsNone(gate.last_sample_perf_s)
+
     def test_stop_and_new_target_discard_previous_history(self):
         gate = self.gate()
         self.feed(gate)

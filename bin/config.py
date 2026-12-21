@@ -78,6 +78,18 @@ def resolve_subject_mapped_value(
     return selected.strip()
 
 
+def choice_delay_values(value):
+    """Normalize the optional delay into a nonempty set of sampling slots."""
+    values = value if isinstance(value, list) else [0.0 if value is None else value]
+    if not values or any(
+        isinstance(delay, bool) or not isinstance(delay, (int, float))
+        or not math.isfinite(delay) or delay < 0 for delay in values
+    ):
+        raise ValueError("choice_delay must be null, a finite non-negative number of seconds, "
+                         "or a nonempty list of such numbers")
+    return tuple(map(float, values))
+
+
 def validate_config(
     cfg: Dict[str, Any],
     required: Optional[List[str]] = None,
@@ -122,11 +134,8 @@ def validate_config(
     if "isi" in cfg:
         if not (isinstance(cfg["isi"], int) or isinstance(cfg["isi"], float)) or cfg["isi"] < 0:
             raise ValueError("Config 'isi' must be a non-negative number (seconds)")
-    if cfg.get("choice_delay") is not None:
-        delay = cfg["choice_delay"]
-        if (isinstance(delay, bool) or not isinstance(delay, (int, float))
-                or not math.isfinite(delay) or delay < 0):
-            raise ValueError("Config 'choice_delay' must be null or a finite non-negative number (seconds)")
+    if "choice_delay" in cfg:
+        choice_delay_values(cfg["choice_delay"])
     # `bg` is task-specific. active_foraging derives background from colors_tsv,
     # but other tasks may still provide `bg`.
     if "bg" in cfg:

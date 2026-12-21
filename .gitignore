@@ -5,9 +5,11 @@
 /sample_images/
 /tests/output/
 /tests/outputs/
+/local/
 task/resources/video
 task/passive_viewing_csc1.py
 create_rgb_swatch_images.py
+
 
 
 # Byte-compiled / optimized / DLL files

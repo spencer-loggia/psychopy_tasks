@@ -603,6 +603,8 @@ class RSVPTaskTests(unittest.TestCase):
         task.utils.TrialBufferManager.return_value.get_next_trial.side_effect = get_trial
         gate = Mock()
         gate.onset = math.inf
+        gate.last_sample_perf_s = None
+        gate.blink_overlaps.return_value = False
         gate.recalibration = None
         gate.fixation_criteria_s, gate.fixation_window_radius = 0.1, 100
         gate.break_perf_s = None
@@ -758,9 +760,12 @@ class RSVPTaskTests(unittest.TestCase):
             pump.cancel.side_effect = cancel_pulse
             pump.stop.side_effect = cancel_pulse
             self.assertEqual(task.run_task(cfg,screen_config={}), 'done')
-            rows = list(csv.DictReader(next(Path(directory).rglob('behavior_log.tsv')).open(), delimiter='\t'))
-            events = list(csv.DictReader(next(Path(directory).rglob('event_log.tsv')).open(),delimiter='\t'))
-            self.last_messages = list(csv.DictReader(next(Path(directory).rglob('message_log.tsv')).open(),delimiter='\t'))
+            def read_log(name):
+                with next(Path(directory).rglob(name)).open() as stream:
+                    return list(csv.DictReader(stream, delimiter='\t'))
+            rows = read_log('behavior_log.tsv')
+            events = read_log('event_log.tsv')
+            self.last_messages = read_log('message_log.tsv')
             self.last_code_library = json.loads(next(Path(directory).rglob('event_code_library.json')).read_text())
             self.last_network = fake_network.messages
             self.last_live_settings = live_settings
@@ -802,15 +807,20 @@ class RSVPTaskTests(unittest.TestCase):
                      and e['event'] in ('option_1_on', 'option_1_off')]
             self.assertEqual(flips[1] - flips[0], 100_000_000)
 
-    def test_short_blinks_delay_only_the_next_stimulus_until_gaze_returns(self):
-        for blink in ((0.05, 0.08), (0.05, 0.25), (0.15, 0.35), (0.16, 0.35)):
+    def test_tolerated_blinks_invalidate_exposures_but_preserve_bout_and_cadence(self):
+        for blink in ((0, 0.125), (0.05, 0.08), (0.05, 0.25), (0.09, 0.12),
+                      (0.15, 0.35), (0.16, 0.35)):
             with self.subTest(blink=blink):
                 rows, events, starts, _, pump, win = self.exercise(
                     gaze_delay_s=0.02, gaze_blinks=(blink,),
                     config_updates={'n': 8, 'automatic_recalibration': True},
                 )
                 self.assertEqual(len(starts), 1)
-                self.assertEqual([row['completed'] for row in rows], ['1'] * 8)
+                overlaps = blink[0] < 0.1
+                self.assertEqual([row['completed'] for row in rows], ['0'] * overlaps + ['1'] * 8)
+                if overlaps:
+                    self.assertEqual(rows[0]['outcome'], 'blink')
+                    self.assertEqual(rows[0]['completed_trials'], '0')
                 self.assertEqual(sum(e['event'] == 'fixation_accepted' for e in events), 1)
                 self.assertEqual(self.last_gate.recalibration.update_count, 1)
                 self.assertFalse(any(e['event'] in ('timeout_interval', 'fixation_broken') for e in events))
@@ -824,12 +834,25 @@ class RSVPTaskTests(unittest.TestCase):
                 self.assertLess(onsets[1] - earliest, 1e9 / 60 + 2_000_000)
                 self.assertFalse(any(blink_observed <= round(at * 1e9) < clear_observed
                                      for at in pump.request_times))
-                for trial in range(1, 9):
+                for trial in range(1, len(rows) + 1):
                     flips = [int(e['task_time_ns']) for e in events if e['trial_num'] == str(trial)
                              and e['event'] in ('option_1_on', 'option_1_off')]
                     self.assertEqual(flips[1] - flips[0], 100_000_000)
                 self.assertTrue(all(row['main_display_transition_misses'] == '0' for row in rows))
                 self.assertTrue(all(b - a == 200_000_000 for a, b in zip(onsets[1:], onsets[2:])))
+
+    def test_ephys_blink_excludes_full_exposure_without_shifting_frames(self):
+        rows, _, starts, generated, _, win = self.exercise(
+            gaze_delay_s=0.02, gaze_blinks=((0, 0.26),),
+            config_updates={'n': 3, 'duration': 0.25, 'iti': 0.25, 'fixation_blink_tolerance_s': 0.3},
+        )
+        self.assertEqual(len(starts), 1)
+        self.assertEqual(generated, 3)
+        self.assertEqual([r['outcome'] for r in rows], ['blink'] + ['completed'] * 3)
+        self.assertEqual([r['completed_trials'] for r in rows], ['0', '1', '2', '3'])
+        onsets = [ns for ns, scene in zip(win.flips, win.scenes) if scene]
+        self.assertEqual([ns - onsets[0] for ns in onsets], [i * 500_000_000 for i in range(4)])
+        self.assertTrue(all(row['main_display_transition_misses'] == '0' for row in rows))
 
     def test_long_blink_times_out_while_next_stimulus_is_waiting(self):
         rows, events, starts, _, _, _ = self.exercise(

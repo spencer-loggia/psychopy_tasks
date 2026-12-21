@@ -383,6 +383,7 @@
       "onset_cue_reset",
       "choice_delay_start",
       "fixation_accepted",
+      "fixation_broken",
       "saccade_timeout",
       "reward_interval",
       "timeout_interval",

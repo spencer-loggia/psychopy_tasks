@@ -188,8 +188,9 @@ def load_block(path, *, config_path=None, scene_size=None):
     gaze = settings.get('gate', {}).get('wait_for_saccade_on_dot', config.get('wait_for_saccade_on_dot', False))
     hold = settings.get('hold', {}).get('hold_before_choice', config.get('hold_before_choice', False))
     cross_size = config.get('fixation_size', 20) if task == 'rsvp' else config.get('fixation_size')
-    if task == 'active_foraging' and cross_size is None:
-        cross_size = 32
+    if task == 'active_foraging':
+        # Current blocks record zero. Older blocks used a 32 px default.
+        cross_size = presentation.get('fixation_size', 32 if cross_size is None else cross_size)
     center = _pair(config.get('center_point', (0, 0)) or (0, 0), 'center_point') if task == 'rsvp' else (0, 0)
     dot_color = config.get('dot_color', (50, 50, 50) if task == 'rsvp' else (155, 155, 155))
     init_color = config.get('init_dot_color') or dot_color

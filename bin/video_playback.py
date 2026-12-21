@@ -11,7 +11,7 @@ import random
 import shutil
 import struct
 import subprocess
-from typing import Any, Optional, Sequence
+from typing import Any, Mapping, Optional, Sequence
 
 import numpy as np
 
@@ -31,9 +31,13 @@ def _slot_metadata_offset(slot_index: int) -> int:
     return _SEQUENCE.size + (int(slot_index) * _SLOT_METADATA.size)
 
 
-def resolve_video_files(video_files: Sequence[str]) -> list[Path]:
+def resolve_video_files(video_files: Sequence[str] | Mapping[str, str]) -> list[Path]:
+    if isinstance(video_files, Mapping):
+        if any(not isinstance(name, str) or not name.strip() for name in video_files):
+            raise ValueError("video_files keys must be non-empty video names")
+        video_files = list(video_files.values())
     if isinstance(video_files, (str, bytes)) or not isinstance(video_files, Sequence):
-        raise ValueError("video_files must be a JSON list of video file paths")
+        raise ValueError("video_files must be a list of paths or a mapping of video names to paths")
     if not video_files:
         raise ValueError("video_files must contain at least one video file path")
 
@@ -313,6 +317,18 @@ def select_random_video_clip(
     frame_rate: float = 30.0,
 ) -> VideoClipSelection:
     """Select a random clip on the configured video-frame timebase."""
+    return plan_video_clip(stream, clip_duration_s, rng=rng, frame_rate=frame_rate)
+
+
+def plan_video_clip(
+    stream: dict[str, Any],
+    clip_duration_s: float,
+    *,
+    start_time_s: Optional[float] = None,
+    rng: Optional[random.Random] = None,
+    frame_rate: float = 30.0,
+) -> VideoClipSelection:
+    """Plan a clip at a fixed offset from the source's first frame, or a random offset."""
     clip_duration_s = float(clip_duration_s)
     if not math.isfinite(clip_duration_s) or clip_duration_s <= 0.0:
         raise ValueError("clip_duration_seconds must be a positive finite value")
@@ -336,13 +352,19 @@ def select_random_video_clip(
             f"source duration {source_duration_s:.6f}"
         )
 
-    chooser = rng or random.Random()
     maximum_start_s = max(0.0, source_duration_s - scheduled_duration_s)
     maximum_start_frame = max(
         0,
         int(math.floor((maximum_start_s * configured_frame_rate) + 1e-9)),
     )
-    start_frame = chooser.randint(0, maximum_start_frame)
+    if start_time_s is None:
+        start_frame = (rng or random.Random()).randint(0, maximum_start_frame)
+    else:
+        if not math.isfinite(start_time_s) or not 0 <= start_time_s <= maximum_start_s + 1e-9:
+            raise ValueError(f"Reference start {start_time_s}s is outside the valid range 0–{maximum_start_s}s")
+        start_frame = int(math.floor(start_time_s * configured_frame_rate + 0.5))
+        if start_frame > maximum_start_frame:
+            raise ValueError("Frame-aligned reference clip exceeds the source duration")
     start_s = source_time_origin_s + (
         float(start_frame) / configured_frame_rate
     )

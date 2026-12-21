@@ -252,13 +252,13 @@ class EyeTrackingConfigTests(unittest.TestCase):
                     self.assertIsInstance(section.get("record_video"), bool, str(path))
                     if section["record_video"]:
                         enabled.add(str(path.relative_to(root)))
-        self.assertEqual(enabled, {"config_files/csc2/yuri_af_ephys_20261118.json",
+        self.assertEqual(enabled, {"config_files/csc2/af_ephys_20261218.json",
                                    "config_files/csc2/ephys_rsvp_fixation.json",
                                    "config_files/video/play_video_config.json"})
 
     def test_recording_has_no_polling_rate_and_uart_defaults_to_100_hz(self):
         cfg = {**asdict(EyeCalibration()), "eye_tracking": {"enabled": True}}
-        self.assertEqual(load_eye_tracking_settings(cfg).uart.poll_rate_hz, 100)
+        self.assertEqual(load_eye_tracking_settings(cfg).uart.poll_rate_hz, 125)
         cfg["eye_tracking"]["record_rate_hz"] = 50
         with self.assertRaisesRegex(ValueError, "record_rate_hz was removed"):
             load_eye_tracking_settings(cfg)

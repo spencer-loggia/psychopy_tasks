@@ -47,6 +47,7 @@ class LiveSettings:
         self.specs = tuple(specs)
         self.boundary = boundary
         self.less_than = tuple(less_than)
+        self.request_validators = {}  # Optional task checks run in the preview before taking the IPC lock.
         self._indices = {spec.name: i for i, spec in enumerate(self.specs)}
         if len(self._indices) != len(self.specs):
             raise ValueError("Live setting names must be unique")
@@ -87,6 +88,8 @@ class LiveSettings:
         """Validate and timestamp a confirmed edit in the preview process."""
         index = self._indices[name]
         value = self.specs[index].validate(value)
+        if name in self.request_validators:
+            self.request_validators[name](value)
         with self._lock:
             desired = {spec.name: self._requested[i] for i, spec in enumerate(self.specs)}
             old = desired[name]

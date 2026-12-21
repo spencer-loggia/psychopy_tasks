@@ -1,3 +1,4 @@
+from collections import Counter
 import math
 import random
 import unittest
@@ -8,6 +9,7 @@ from bin.afc_geometry import (
     prepare_afc_placement,
     resolve_stimulus_circle,
 )
+from bin.dot_fixation import FIXATION_RADIUS_EPSILON_PX
 from bin.screen import oriented_size, rotate_centered_point, software_stimulus_rotation
 
 
@@ -197,6 +199,147 @@ class AFCGeometryTests(unittest.TestCase):
         points = placement.sample(rng=rng)
         self.assertEqual(points, [(100, 100), (200, 100)])
         self.assertEqual(rng.uniform.call_count, 6)
+
+    @staticmethod
+    def _ephys_placement():
+        return prepare_afc_placement(
+            False, 2, None, 400, (180, 180), (1600, 2560),
+            placement_distribution="uniform", display_margin=(200, 200, 600, 400),
+            choice_hitbox_scale=1.25, initiation_cue_position_px=(400, -650),
+        )
+
+    def test_gaze_spacing_uses_larger_of_radius_and_scaled_longest_touch_edge(self):
+        placement = self._ephys_placement()
+        self.assertEqual(placement.gaze_spacing_px(300), 450)
+        self.assertEqual(placement.gaze_spacing_px(500), 500)
+        for shape in ((100, 180), (180, 100)):
+            rectangle = prepare_afc_placement(
+                False, 2, None, 300, shape, (1600, 2560), choice_hitbox_scale=1.25,
+            )
+            self.assertEqual(rectangle.gaze_spacing_px(200), 450)
+
+    def test_uniform_gaze_pairs_match_independent_rejection_without_boundary_pileup(self):
+        placement = self._ephys_placement()
+        spacing = placement.gaze_spacing_px(300)
+        rng = random.Random(20261218)
+        reference = random.Random(12345)
+        samples = 30000
+
+        def reference_pair():
+            # Draw both points in the full rectangle. Reject a whole proposal
+            # if either point is in the cue region or they are too close.
+            while True:
+                pair = [(reference.uniform(-510, 510), reference.uniform(-790, 590)) for _ in range(2)]
+                if all(math.dist(p, (400, -650)) >= 400 for p in pair) and math.dist(*pair) > 450:
+                    return pair
+
+        def histogram(draw):
+            bins = [Counter(), Counter()]
+            near_cutoff = 0
+            for _ in range(samples):
+                pair = draw()
+                distance = math.dist(*pair)
+                self.assertGreater(distance, 450)
+                near_cutoff += distance <= 451
+                for counts, (x, y) in zip(bins, pair):
+                    counts[int((x + 510) / 340), int((y + 790) / 460)] += 1
+            return bins, near_cutoff
+
+        # The region available to the partner varies across the screen.
+        # Compare each option's 3x3 grid with valid pairs, not flat marginals.
+        actual, near = histogram(lambda: placement.sample(rng=rng, min_center_distance_px=spacing))
+        expected, ref_near = histogram(reference_pair)
+        for observed, target in zip(actual, expected):
+            for cell in observed.keys() | target.keys():
+                self.assertAlmostEqual(observed[cell] / samples, target[cell] / samples, delta=0.008)
+        self.assertAlmostEqual(near / samples, ref_near / samples, delta=0.001)
+
+    def test_radius_edit_preserves_trial_rng_and_rejects_unreliable_layouts(self):
+        placement = self._ephys_placement()
+        before = random.getstate()
+        placement.validate_gaze_radius(500)
+        with self.assertRaisesRegex(ValueError, "Cannot fit options reliably"):
+            placement.validate_gaze_radius(1400)
+        self.assertEqual(random.getstate(), before)
+
+    def test_center_spacing_on_ephys_display_tracks_live_radius(self):
+        placement = self._ephys_placement()
+        rng = random.Random(20261218)
+        for distance in (600, 300, 450, 0):
+            with self.subTest(distance=distance):
+                distances = []
+                for _ in range(500):
+                    p, q = placement.sample(rng=rng, min_center_distance_px=distance)
+                    distances.append(math.dist(p, q))
+                    self.assertTrue(abs(p[0] - q[0]) > 225 or abs(p[1] - q[1]) > 225)
+                    for x, y in (p, q):
+                        self.assertTrue(-510 <= x <= 510 and -790 <= y <= 590)
+                        self.assertGreaterEqual(math.dist((400, -650), (x, y)), 400)
+                self.assertGreater(min(distances), distance + 2 * FIXATION_RADIUS_EPSILON_PX)
+                self.assertLess(min(distances), max(300, distance + 25))
+
+    def test_strict_center_spacing_restarts_rejected_pairs(self):
+        placement = prepare_afc_placement(
+            False, 2, None, None, (10, 10), (800, 600), placement_distribution="uniform",
+        )
+        # At the center, no second point is possible. Both a tangent pair
+        # and a pair separated by just one window's epsilon must also fail.
+        rng = Mock()
+        rng.uniform.side_effect = [
+            0, 0, 395, 295,
+            -300, 0, 300, 0,
+            -300, 0, 300 + FIXATION_RADIUS_EPSILON_PX, 0,
+            -300, -100, 300, 100,
+        ]
+        self.assertEqual(
+            placement.sample(rng=rng, min_center_distance_px=600, max_attempts=8),
+            [(-300, -100), (300, 100)],
+        )
+
+    def test_all_center_distances_on_clipped_circle_uniform_and_fixed_layout(self):
+        for distribution, fixed in (("uniform", False), ("circle", False), ("circle", True)):
+            with self.subTest(distribution=distribution, fixed=fixed):
+                placement = prepare_afc_placement(
+                    fixed, 4, (0, 0), 200, (20, 20), (800, 600),
+                    display_margin=(0, 0, 100, 0), placement_distribution=distribution,
+                    fixed_layout_rotation_degrees=90,
+                )
+                rng = random.Random(72)
+                for _ in range(100):
+                    points = placement.sample(rng=rng, min_center_distance_px=200)
+                    if fixed:
+                        self.assertEqual(points, placement.sample())
+                    for i, p in enumerate(points):
+                        self.assertLessEqual(p[1], 190)
+                        if distribution == "circle":
+                            self.assertAlmostEqual(math.hypot(*p), 200)
+                        for q in points[:i]:
+                            self.assertGreater(math.dist(p, q), 200)
+
+    def test_center_distance_validation_and_impossible_layouts(self):
+        for distribution, fixed in (("uniform", False), ("circle", False), ("circle", True)):
+            with self.subTest(distribution=distribution, fixed=fixed):
+                placement = prepare_afc_placement(
+                    fixed, 4, None, 100, (10, 10), (800, 600), placement_distribution=distribution,
+                )
+                impossible = math.hypot(790, 590) if distribution == "uniform" else math.sqrt(2) * 100
+                rng = Mock()
+                for distance in (-1, None, True, "12", float("nan"), float("inf"), impossible):
+                    with self.assertRaisesRegex(ValueError, "min_center_distance_px"):
+                        placement.sample(rng=rng, min_center_distance_px=distance)
+                rng.uniform.assert_not_called()
+                single = prepare_afc_placement(
+                    fixed, 1, None, 100, (10, 10), (800, 600), placement_distribution=distribution,
+                )
+                self.assertEqual(len(single.sample(rng=random.Random(3), min_center_distance_px=5000)), 1)
+
+    def test_unachievable_spacing_on_narrow_arc_stops_at_budget(self):
+        placement = prepare_afc_placement(False, 2, (-1400, 0), 1101, (10, 10), (800, 600),
+                                          display_margin=95)
+        rng = Mock(wraps=random.Random(14))
+        with self.assertRaisesRegex(RuntimeError, "circle arcs.*min_center_distance_px=150"):
+            placement.sample(rng=rng, max_attempts=25, min_center_distance_px=150)
+        self.assertEqual(rng.uniform.call_count, 25)
 
     def test_uniform_impossible_packing_fails_instead_of_overlapping(self):
         placement = prepare_afc_placement(

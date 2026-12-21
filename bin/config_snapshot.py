@@ -186,7 +186,7 @@ def build_task_config_snapshot(
         _narrow_subject_maps(result)
         # The palette determines the background; these legacy knobs are not
         # forwarded by active_foraging.main to the presenter or renderer.
-        _drop(result, {"bg", "svg_size", "margin", "choice_hitbox_scale"})
+        _drop(result, {"bg", "svg_size", "margin", "choice_hitbox_scale", "fixation_size"})
 
     elif task == "afc_csc1":
         # CSC1 always self-initiates, regardless of this deprecated flag.

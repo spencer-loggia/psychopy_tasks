@@ -194,8 +194,8 @@ class TaskEyeTrackingTests(unittest.TestCase):
             self.assertGreaterEqual(timestamps[0], 0)
             self.assertGreater(timestamps[-1] - timestamps[0], 900_000_000)
             actual_hz = (len(rows) - 1) * 1_000_000_000 / (timestamps[-1] - timestamps[0])
-            self.assertGreater(actual_hz, 75)
-            self.assertLess(actual_hz, 115)
+            self.assertGreater(actual_hz, 95)
+            self.assertLess(actual_hz, 140)
             self.assertTrue(any(
                 row["screen_ready"] == "1" and not math.isnan(float(row["x_screen_px"]))
                 for row in rows

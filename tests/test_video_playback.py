@@ -1,10 +1,12 @@
 from collections import deque
+import csv
 from dataclasses import asdict
 import ctypes
 import importlib.util
 import json
 import math
 from multiprocessing import shared_memory
+import os
 import queue
 import random
 import shutil
@@ -12,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import types
 import unittest
 from pathlib import Path
@@ -34,6 +37,7 @@ from bin.video_playback import (
     SharedVideoFrameReader,
     center_crop_bounds,
     parse_frame_rate,
+    plan_video_clip,
     plan_video_refresh_cadence,
     probe_video_stream,
     select_random_video_clip,
@@ -184,6 +188,17 @@ class VideoPlaybackTests(unittest.TestCase):
                     "avg_frame_rate": "30/1",
                 },
             )
+
+    def test_fixed_clip_uses_frame_timebase_and_first_frame_origin(self):
+        clip = plan_video_clip({"duration": 20, "start_time": 1.5}, 2, start_time_s=3.09, frame_rate=24)
+        self.assertEqual(clip.start_frame, 74)
+        self.assertEqual(clip.frame_count, 48)
+        self.assertAlmostEqual(clip.start_s, 1.5 + 74 / 24)
+        self.assertAlmostEqual(clip.end_s, clip.start_s + 2)
+        self.assertEqual(plan_video_clip({"duration": 20}, 2, start_time_s=18).end_s, 20)
+        for start in (-1, float("nan"), 18.01):
+            with self.subTest(start=start), self.assertRaises(ValueError):
+                plan_video_clip({"duration": 20}, 2, start_time_s=start)
 
     def test_random_clip_is_frame_aligned_and_within_source(self):
         stream = {
@@ -1460,7 +1475,7 @@ class PlayVideoTaskTests(unittest.TestCase):
                 module, utils, _ = self._make_validation_harness(
                     source_rate="24/1", monitor_rate=60,
                 )
-                module.probe_video_stream.return_value["duration"] = "600"
+                module.probe_video_stream.return_value["duration"] = "3000"
                 path = Path(tmp) / "clip.mp4"
                 path.touch()
                 cfg.update(asdict(EyeCalibration()))
@@ -1472,8 +1487,11 @@ class PlayVideoTaskTests(unittest.TestCase):
                 utils.play_video_fill_screen.return_value = {
                     "video_name": "clip.mp4", "aborted": False,
                 }
+                files = cfg["video_files"]
+                sources = {name: str(path) for name in files} if isinstance(files, dict) else [str(path)]
                 self.assertEqual(module.run_task(
-                    video_files=[str(path)], output_dir=tmp, raspi=True,
+                    video_files=sources, output_dir=tmp, raspi=True,
+                    reference=cfg.get("reference"), seed=1,
                     clip_duration_seconds=cfg["clip_duration_seconds"],
                     num_clips=cfg["num_clips"], frame_rate=cfg["frame_rate"],
                     pump_pulse_time_seconds=cfg["pump_pulse_time_seconds"],
@@ -1482,14 +1500,161 @@ class PlayVideoTaskTests(unittest.TestCase):
                 session_args = module.SessionLogBundle.call_args.kwargs
                 self.addCleanup(session_args["live_settings"].close,
                                 module.SessionLogBundle.return_value.message_logger)
-                self.assertIs(session_args["eye_tracking_config"].uart.record_video,
-                              cfg["eye_tracking"]["record_video"])
+                if cfg["eye_tracking"]["enabled"]:
+                    self.assertIs(session_args["eye_tracking_config"].uart.record_video,
+                                  cfg["eye_tracking"]["record_video"])
+                else:
+                    self.assertIsNone(session_args["eye_tracking_config"])
                 self.assertEqual(utils.play_video_fill_screen.call_count, 1)
                 row = module.SessionLogBundle.return_value.behavior_logger.writerow.call_args.args[0]
+                if "reference" in cfg:
+                    starts = {name: start for name, _, start in cfg["reference"]["clips"]}
+                    self.assertEqual(utils.play_video_fill_screen.call_args.kwargs["clip_start_s"],
+                                     starts[row["reference_clip_name"]])
                 self.assertEqual(row["pump_pulse_time"], cfg["pump_pulse_time_seconds"])
                 self.assertEqual(float(row["requested_clip_duration_seconds"]), cfg["clip_duration_seconds"])
                 self.assertTrue(outputs.write.call_args_list)
                 self.assertTrue(all(call.args == (0, False) for call in outputs.write.call_args_list))
+
+    def test_video_reference_validation_precedes_window_even_for_undrawn_clips(self):
+        module, utils, _ = self._make_validation_harness(source_rate="30/1", monitor_rate=60)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "movie.mp4"
+            path.touch()
+            valid = ["opening", "movie", 0]
+            for probability, clips in (
+                (.01, []), (.01, [valid, valid]), (.01, [["a", "missing", 0]]),
+                (.01, [["a", "movie"]]), (.01, [["", "movie", 0]]),
+                (.01, [["a", "movie", -1]]), (.01, [["a", "movie", "5"]]),
+                (.01, [valid, ["past_end", "movie", 59]]), (1.2, [valid]),
+            ):
+                with self.subTest(clips=clips), self.assertRaises(ValueError):
+                    module.run_task(
+                        video_files={"movie": str(path)}, output_dir=tmp, num_clips=1, clip_duration_seconds=2,
+                        reference=dict(ref_prob=probability, clips=clips),
+                    )
+            utils.setup_task_window.assert_not_called()
+
+    def test_video_reference_probability_and_named_sources(self):
+        module, utils, messages = self._make_validation_harness(source_rate="24/1", monitor_rate=60)
+        module.probe_video_stream.return_value["start_time"] = 1.25
+        utils.play_video_fill_screen.return_value = {
+            "video_name": "source.mp4", "aborted": False, "start_flip_perf_ns": 12345,
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            sources = {"a": Path(tmp) / "alpha.mp4", "b": Path(tmp) / "beta.mp4"}
+            for path in sources.values():
+                path.touch()
+            clips = [["first", "a", 2], ["second", "b", 12]]
+            with patch.object(module, "select_random_video_clip", wraps=module.select_random_video_clip) as random_clip:
+                module.run_task(video_files=sources, output_dir=tmp, frame_rate=24, seed=1,
+                                clip_duration_seconds=2, num_clips=6, reference=dict(ref_prob=.5, clips=clips))
+                self.assertEqual(random_clip.call_count, 4)
+            self.assertEqual(module.probe_video_stream.call_count, 2)
+            behavior = module.SessionLogBundle.return_value.behavior_logger.writerow.call_args_list
+            rows = [call.args[0] for call in behavior]
+            self.assertEqual([row["reference_shown"] for row in rows], [1, 0, 1, 0, 0, 0])
+            calls = utils.play_video_fill_screen.call_args_list
+            self.assertCountEqual([rows[i]["reference_clip_name"] for i in (0, 2)], ["first", "second"])
+            for i in (0, 2):
+                name = rows[i]["reference_video_name"]
+                self.assertEqual(calls[i].kwargs["video_path"], sources[name])
+                self.assertEqual(calls[i].kwargs["clip_start_s"], {"a": 3.25, "b": 13.25}[name])
+                self.assertEqual(calls[i].kwargs["video_frame_count"], 48)
+            self.assertEqual(sum(msg.startswith("reference_clip ") for _, msg in messages), 2)
+
+    def test_video_reference_state_tracks_onsets_across_blocks_and_cycles(self):
+        from bin.logger import SessionLogBundle
+        from interface.experiment_manager import ExperimentManager
+
+        root = Path(__file__).resolve().parents[1]
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        work = Path(temp.name)
+        shutil.copy(root / "event_name_library.json", work)
+        source = work / "movie.mp4"
+        source.touch()
+        config = work / "video.json"
+        cfg = dict(config_name="movie", video_files={"movie": str(source)}, seed=10,
+                   frame_rate=24, clip_duration_seconds=2, num_clips=3, raspi=False,
+                   reference=dict(ref_prob=1, clips=[["A", "movie", 1], ["B", "movie", 3]]))
+        manager = ExperimentManager(working_dir=work, launch_config_path=work / "launch.json",
+                                    launch_config={"initial_state": {}}, subject_name="Yuri", subject_code="Y")
+        self.addCleanup(manager.finish)
+
+        def progress():
+            return json.loads(manager.state_path.read_text())["video_reference"]
+
+        def run(mode):
+            config.write_text(json.dumps(cfg))
+            block = manager.prepare_block(task_name="Video", launch_value=str(root / "task/play_video.py"),
+                                          config_value=str(config))
+            module, utils, _ = self._make_validation_harness(source_rate="24/1", monitor_rate=60)
+            module.SessionLogBundle = SessionLogBundle
+
+            def play(**kwargs):
+                if mode == "unseen":
+                    return dict(video_name="movie.mp4", frames_presented=0, aborted=True, abort_reason="escape")
+                onset = time.perf_counter_ns()
+                if kwargs["video_onset_callback"]:
+                    kwargs["video_onset_callback"](onset / 1e9)
+                if mode == "error":
+                    raise RuntimeError("decoder stopped after onset")
+                return dict(video_name="movie.mp4", start_flip_perf_ns=onset, frames_presented=1,
+                            aborted=mode == "partial", abort_reason="escape" if mode == "partial" else "")
+
+            utils.play_video_fill_screen.side_effect = play
+            with patch.dict(os.environ, manager.subprocess_environment(block)), patch.object(
+                    sys, "argv", ["play_video", "--config", str(block.config_path)]):
+                if mode == "done":
+                    module.main()
+                else:
+                    with self.assertRaises(SystemExit) as stopped, patch.object(sys, "stderr"):
+                        module.main()
+                    self.assertEqual(stopped.exception.code, 1 if mode == "error" else module.USER_EXIT_CODE)
+            manager.finish_block(block)
+            snapshot = json.loads(block.config_path.read_text())
+            self.assertNotIn("video_reference", snapshot)
+            with (block.output_dir / "behavior_log.tsv").open() as stream:
+                rows = list(csv.DictReader(stream, delimiter="\t"))
+            return snapshot.get("reference_info"), rows
+
+        info, rows = run("unseen")
+        self.assertEqual(info["num_shown"], 0)
+        self.assertEqual(rows[0]["reference_shown"], "0")
+        self.assertEqual(progress()["current_position"], 0)
+        first = progress()["permutations"][0]
+        info, rows = run("partial")
+        self.assertEqual(info["ref_set"], first[:1])
+        self.assertEqual(rows[0]["reference_shown"], "1")
+        self.assertEqual(progress()["current_position"], 1)
+        info, _ = run("done")
+        state = progress()
+        self.assertEqual(info["ref_set"], first[1:] + state["permutations"][1])
+        self.assertEqual((state["current_permutation"], state["current_position"]), (2, 0))
+        self.assertEqual(len(state["permutations"]), 3)
+        self.assertEqual([row["block_num"] for row in state["history"]], [2, 3, 3, 3])
+        self.assertTrue(all(row["task_time_ns"] >= 0 for row in state["history"]))
+        cfg["reference"]["enabled"] = False
+        info, rows = run("done")
+        self.assertIsNone(info)
+        self.assertNotIn("reference_shown", rows[0])
+        self.assertEqual(progress(), state)
+        cfg["reference"]["enabled"] = True
+        info, rows = run("error")
+        self.assertEqual(info["num_shown"], 1)
+        self.assertEqual(rows[0]["reference_shown"], "1")
+        self.assertEqual(progress()["current_position"], 1)
+        original = progress()
+        cfg["reference"]["clips"] = [["new", "movie", 7]]
+        info, _ = run("partial")
+        self.assertEqual(info["ref_set"][0]["clip_name"], "new")
+        self.assertEqual(len(progress()["history"]), 1)
+        cfg["reference"]["clips"] = [["A", "movie", 1], ["B", "movie", 3]]
+        info, _ = run("unseen")
+        self.assertEqual(info["start_position"], 1)
+        self.assertEqual(progress()["history"], original["history"])
+        self.assertEqual(progress()["permutations"], original["permutations"])
 
     def test_pulse_edit_updates_next_clip_controller_and_behavior_row(self):
         from bin.pump_control import PumpPulseControl

@@ -17,7 +17,10 @@ from unittest.mock import Mock, patch
 import numpy as np
 
 from bin.logger import EventCodeLibrary, EventLogger, load_task_event_definitions
-from bin.dot_fixation import FIXATION_UNAVAILABLE
+from bin.dot_fixation import DotFixationGate, FIXATION_UNAVAILABLE
+from bin.eye_tracking import EyeCalibration, EyeTrackerState
+from bin.eye_tracking_config import EyeTrackingSettings
+from bin.foraging_references import ReferenceSchedule
 from bin.participant_view import ParticipantView
 from bin.screen import oriented_size, rotate_centered_point
 from bin.task_clock import TaskClock
@@ -33,6 +36,9 @@ class Stimulus:
             setattr(self, key, value)
 
     def draw(self):
+        if getattr(self, "is_background", False):
+            # An abort repaints the full back buffer over the prepared scene.
+            self.win.pending_images.clear()
         if self.win is not None and getattr(self, "is_image", False):
             self.win.pending_images.append(tuple(self.pos))
 
@@ -78,6 +84,7 @@ class Gate:
     """Controllable acquisition result; the real sample policy has separate tests."""
 
     fixation_window_radius = 40
+    break_perf_s = None
 
     def __init__(self, accept_after_s, schedule=None, arrival_after_s=...):
         self.accept_after_s = accept_after_s
@@ -106,7 +113,7 @@ class Gate:
     def _per_dot(self, value):
         return value[len(self.starts) - 1] if isinstance(value, tuple) else value
 
-    def stop(self):
+    def stop(self, *, blocking=True):
         self.stopped = True
 
     def reached_dot_before(self, deadline_perf_s):
@@ -192,7 +199,8 @@ class ActiveForagingFixationTests(unittest.TestCase):
                 hold_cue_to_init_time_s=0.0, setup_mouse=None, stop_after_s=None,
                 require_hold=None, rotation=0, choice_delay=None, on_poll=None,
                 pre_options_cue_duration=0, pre_options_delay=0,
-                detect_pre_options_cue_touch=False, cue_size=20, initiation_hitbox_scale=1.5):
+                detect_pre_options_cue_touch=False, cue_size=20, initiation_hitbox_scale=1.5,
+                reference=None):
         clock = FakeClock()
         module, psychopy = load_presenter(clock)
         window = Display(clock)
@@ -205,6 +213,13 @@ class ActiveForagingFixationTests(unittest.TestCase):
         preview = Mock()
         metadata = {}
         options = [(index + 1, 1) for index in range(num_options)]
+        preloaded = {option: np.zeros((20, 20, 3), dtype=np.uint8) for option in options}
+        if reference is not None:
+            self.assertTrue(reference.replace_first(
+                options, [(i, 0, 0) for i in range(num_options)], preloaded,
+                {reference.pairs[0]: np.full((20, 20, 3), 80, dtype=np.uint8)},
+            ))
+            self.assertEqual(options[0], reference.pairs[0])
         positions = [(index * 200 - 100, 0) for index in range(num_options)]
         tone_times = []
 
@@ -262,11 +277,11 @@ class ActiveForagingFixationTests(unittest.TestCase):
         ), patch.object(module, "serialize_preview_image", return_value=None):
             result = module.present_trial_with_persistent_dots(
                 win=window,
-                preloaded={option: np.zeros((20, 20, 3), dtype=np.uint8) for option in options},
+                preloaded=preloaded,
                 trial_options=options, positions=positions,
                 duration=duration if sequential or memory else 0,
                 choice_time=choice_time, dot_size=10, dot_color=(50, 50, 50),
-                bg_rect=Stimulus(), fix=None, logger=logger, trial_num=3,
+                bg_rect=Stimulus(window, is_background=True), fix=None, logger=logger, trial_num=3,
                 isi=isi, bg_rgb_255=(128, 128, 128), fps=60,
                 sequential=sequential, is_memory=memory, trial_meta=metadata,
                 experimenter_preview=preview, external_abort_checker=abort,
@@ -489,6 +504,38 @@ class ActiveForagingFixationTests(unittest.TestCase):
             self.assertEqual(delay["task_time_ns"], offset["task_time_ns"])
             self.assertEqual(int(choice["task_time_ns"]) - int(delay["task_time_ns"]), 300_000_000)
 
+    def test_reference_keeps_identical_display_flips_and_choice_timing(self):
+        info = dict(start_permutation=0, start_position=0, block_seed=22,
+                    permutation=[dict(set_id="A", shape_index=2, color_index=1)])
+        reference = ReferenceSchedule(info, ref_prob=1, shape_ids=[1, 2, 3],
+                                      color_id_matrix=np.array([[1, 2]]))
+        settings = dict(hold_cue=True, isi=0.15, duration=0.25, choice_delay=0.15,
+                        hold_cue_to_init_time_s=0.1, accepted_after=0.10, stop_after_s=3)
+        ordinary = self.present(**settings)
+        replaced = self.present(reference=reference, **settings)
+        self.assertIn("choice_start", [event["event"] for event in replaced[1]])
+        self.assertEqual(ordinary[4].flips, replaced[4].flips)
+        self.assertEqual(ordinary[1], replaced[1])
+        for key in ("option_1_on_perf_ns", "gray_flip_perf_ns", "main_display_transition_count",
+                    "main_display_transition_misses", "main_display_max_transition_error_s"):
+            self.assertEqual(ordinary[2][key], replaced[2][key])
+
+    def test_first_option_timestamp_uses_actual_flip_including_skips_and_repeated_gaze(self):
+        for settings in [
+            dict(accepted_after=None, timeout=0.15),
+            dict(accepted_after=(0.02, None), timeout=0.15),
+            dict(memory=False),
+            dict(sequential=False, gated=False),
+            dict(sequential=False, memory=False, choice_time=0.35, schedule=[(0.02, 2)]),
+            dict(sequential=False, memory=False, choice_time=0.35,
+                 schedule=[(0.02, 2), (0.14, None), (0.20, 1), (0.29, None), (0.33, 1)]),
+        ]:
+            with self.subTest(settings=settings):
+                _, events, metadata, *_ = self.present(**settings)
+                expected = next((event["timestamp_perf_ns"] for event in events
+                                 if event["event"] in ("options_on", "option_1_on")), None)
+                self.assertEqual(metadata.get("option_1_on_perf_ns"), expected)
+
     def test_each_sequential_dot_waits_for_fixation_and_logs_once(self):
         result, events, metadata, gate, window, preview = self.present()
         self.assertEqual(result, (False, None))
@@ -516,6 +563,123 @@ class ActiveForagingFixationTests(unittest.TestCase):
             dot = next(event for event in events if event["event"] == f"option_{index}_dot")
             stimulus = next(event for event in events if event["event"] == f"option_{index}_on")
             self.assertAlmostEqual((stimulus["timestamp_perf_ns"] - dot["timestamp_perf_ns"]) / 1e9, 0.2, places=8)
+
+    def test_sequential_break_before_reveal_or_during_image_aborts_only_attempt(self):
+        for loss, revealed in ((.07, False), (.098, True), (.14, True)):
+            with self.subTest(loss=loss):
+                tone = Mock()
+                result, events, metadata, gate, window, _ = self.present(
+                    schedule=[(.02, 1), (loss, None)], hold_cue=True, on_choice_start=tone,
+                )
+                names = [e["event"] for e in events]
+                self.assertEqual(result, (False, None))
+                self.assertTrue(gate.stopped)
+                self.assertTrue(metadata["fixation_broken"])
+                self.assertEqual(names.count("fixation_broken"), 1)
+                self.assertNotIn("saccade_timeout", names)
+                self.assertNotIn("option_2_dot", names)
+                self.assertNotIn("choice_start", names)
+                self.assertEqual(names.count("option_1_on"), int(revealed))
+                self.assertEqual(names.count("option_1_off"), int(revealed))
+                broken = events[names.index("fixation_broken")]["timestamp_perf_ns"]
+                self.assertLessEqual(metadata["gray_flip_perf_ns"] - broken, 16_666_667)
+                if revealed:
+                    self.assertEqual(events[names.index("option_1_off")]["timestamp_perf_ns"],
+                                     metadata["gray_flip_perf_ns"])
+                self.assertEqual(window.scenes[-1], ())
+                tone.assert_not_called()
+
+    def test_second_option_loss_hides_only_that_image_and_cancels_choice(self):
+        def status(gate, *, now_s):
+            if len(gate.starts) == 2 and now_s - gate.onset_s >= .14:
+                return None
+            return 1
+
+        with patch.object(Gate, "status", status):
+            for memory in (False, True):
+                with self.subTest(memory=memory):
+                    _, events, meta, _, _, _ = self.present(memory=memory, choice_delay=.2)
+                    names = [e["event"] for e in events]
+                    self.assertEqual(names.count("option_1_off"), 1)
+                    self.assertEqual(names.count("option_2_off"), 1)
+                    self.assertEqual(events[names.index("option_2_off")]["timestamp_perf_ns"],
+                                     meta["gray_flip_perf_ns"])
+                    self.assertIn("fixation_broken", names)
+                    self.assertNotIn("choice_delay_start", names)
+                    self.assertNotIn("choice_start", names)
+
+    def test_sequential_delayed_sample_uses_actual_image_offset_as_cutoff(self):
+        # Return an out-of-window sample and recovery together, after image
+        # offset but before choice. Only the pre-offset loss invalidates it.
+        for lost_ms in (190, 200, 210):
+            with self.subTest(lost_ms=lost_ms):
+                gate = DotFixationGate(
+                    EyeTrackingSettings(calibration=EyeCalibration(x_scale=1, y_scale=1)),
+                    fixation_criteria_s=.02, fixation_window_radius=40, sustained=True,
+                )
+                next_ms = 0
+
+                def deliver(clock, window):
+                    nonlocal next_ms
+                    if not window.flips:
+                        return
+                    elapsed_ms = (clock.ns - window.flips[0]) / 1e6
+                    while next_ms + 30 <= elapsed_ms:
+                        if next_ms == lost_ms and next_ms + 40 > elapsed_ms:
+                            return
+                        gate.observe(EyeTrackerState(
+                            timestamp_perf_s=(window.flips[0] + next_ms * 1_000_000) / 1e9,
+                            frame_sequence=next_ms + 1, valid=True,
+                            x_smooth_px=0 if next_ms == lost_ms else -.125,
+                        ))
+                        next_ms += 10
+
+                with patch(__name__ + ".Gate", return_value=gate):
+                    result, events, meta, _, window, _ = self.present(
+                        on_poll=deliver, num_options=1, choice_delay=.1,
+                    )
+                names = [e["event"] for e in events]
+                self.assertEqual(result, (False, None))
+                self.assertEqual(names.count("option_1_off"), 1)
+                self.assertEqual(window.flips[2] - window.flips[1], 100_000_000)
+                self.assertEqual("choice_start" in names, lost_ms >= 200)
+                self.assertEqual("fixation_broken" in names, lost_ms < 200)
+                if lost_ms < 200:
+                    broken = events[names.index("fixation_broken")]
+                    self.assertEqual(broken["timestamp_perf_ns"] - window.flips[0], lost_ms * 1_000_000)
+                self.assertEqual(meta["main_display_transition_misses"], 0)
+
+    def test_loss_in_last_swap_suppresses_choice_tone_and_touch(self):
+        tone = Mock()
+        # Last poll before the swap is ~8 ms before offset at 60 Hz.
+        result, events, meta, _, _, _ = self.present(
+            schedule=[(.02, 1), (.198, None)], num_options=1,
+            on_choice_start=tone, click_after=.21,
+        )
+        self.assertTrue(meta["fixation_broken"])
+        self.assertEqual(result, (False, None))
+        names = [e["event"] for e in events]
+        self.assertEqual(names.count("option_1_off"), 1)
+        self.assertNotIn("choice_start", names)
+        self.assertNotIn("option_touch", names)
+        tone.assert_not_called()
+
+    def test_sequential_busy_gate_and_post_offset_loss_preserve_schedule(self):
+        _, _, _, _, baseline, _ = self.present(accepted_after=.02, choice_delay=.1)
+        _, events, meta, _, window, _ = self.present(
+            schedule=[(.02, 1), (.08, FIXATION_UNAVAILABLE), (.14, 1), (.21, None)],
+            choice_delay=.1,
+        )
+        self.assertFalse(meta.get("fixation_broken"))
+        self.assertEqual(window.flips, baseline.flips)
+        self.assertEqual(sum(e["event"] == "fixation_accepted" for e in events), 2)
+
+    def test_sequential_non_foraging_gate_still_ends_on_acceptance(self):
+        _, events, meta, _, _, _ = self.present(
+            schedule=[(.02, 1), (.07, None)], event_profile="match2cue",
+        )
+        self.assertFalse(meta.get("fixation_broken"))
+        self.assertIn("choice_start", [e["event"] for e in events])
 
     def test_timeout_clears_without_presenting_stimulus_or_opening_choice(self):
         result, events, metadata, gate, window, _ = self.present(accepted_after=None, timeout=0.25)
@@ -1598,6 +1762,8 @@ class ActiveForagingFixationTests(unittest.TestCase):
                   "option_1_on": ("1101", "frame_flip"), "option_2_on": ("1102", "frame_flip")}),
             ({"accepted_after": None, "timeout": 0.25},
              {"saccade_timeout": ("206", "interaction")}),
+            ({"schedule": [(0.02, 1), (0.14, None)]},
+             {"fixation_broken": ("207", "interaction"), "option_1_off": ("1201", "frame_flip")}),
             ({"sequential": False, "memory": False, "choice_time": 0.3,
               "schedule": [(0.02, 1), (0.14, None), (0.20, 2)]},
              {"fixation_accepted": ("205", "interaction"),

@@ -2835,8 +2835,6 @@ def present_trial_with_persistent_dots(
     def _commit_choice(chosen_idx: int, click_pos: Tuple[float, float], click_perf_ns: int) -> bool:
         click_perf = click_perf_ns / 1_000_000_000
         nonlocal click_registered, click_perf_capture, click_meta, chosen_info, chosen_preview_index
-        if hold_before_choice and click_perf_ns < choice_perf_ns:
-            return False
         if is_active_foraging and (
             first_option_flip_perf_ns is None or click_perf_ns < first_option_flip_perf_ns
         ):
@@ -2897,7 +2895,10 @@ def present_trial_with_persistent_dots(
         _arm_choice_input()
 
     def _process_choice_touch(touch_sample, *, origin: str, acquire_position=True) -> None:
-        if not touch_sample.press_started or choice_perf is None:
+        # A buffered touch delivered by the opening swap can precede the
+        # actual go flip, even after the input clock was reset for choice.
+        if (not touch_sample.press_started or choice_perf_ns is None
+                or touch_sample.timestamp_perf_ns < choice_perf_ns):
             return
         click_pos = touch_sample.position
         chosen_idx = _match_choice_target(click_pos)
@@ -3594,8 +3595,7 @@ def present_trial_with_persistent_dots(
         # refresh may only now be available. Require its recorded event time
         # inside the actual choice interval; never wait after the closing flip.
         final_touch = mouse_presses.poll()
-        if (final_touch.press_timestamp_valid
-                and choice_perf_ns <= final_touch.timestamp_perf_ns < clear_timing.actual_perf_ns):
+        if final_touch.press_timestamp_valid and final_touch.timestamp_perf_ns < clear_timing.actual_perf_ns:
             _process_choice_touch(final_touch, origin="choice_end_buffered_touch", acquire_position=False)
     _record_option_scene(clear_timing, [], option_phase=False)
     dots.clear()

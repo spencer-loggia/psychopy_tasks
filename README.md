@@ -1694,10 +1694,11 @@ Positive delays use the nearest whole number of display frames.
 For example, `0.066` is four frames (about 66.7 ms)
 at 60 Hz. During the delay, option images are hidden, existing location dots remain,
 and any required initiation-cue hold stays active. The choice tone and the full
-`choice_time` window begin together on the subsequent choice flip. The delay onset
-is logged as `choice_delay_start`, alongside any option-offset events. It does not
-apply to simultaneous non-memory trials, where presentation and choice share one
-window. `--choice_delay 0.15 0.3 0.45` overrides the JSON value.
+`choice_time` window begin together on the subsequent choice flip. Touches timestamped
+before that flip are ineligible, even when the input arrives during choice. The delay
+onset is logged as `choice_delay_start`, alongside any option-offset events.
+Simultaneous non-memory trials share one window for presentation and choice.
+`--choice_delay 0.15 0.3 0.45` overrides the JSON value.
 
 In every active-foraging mode, an option touch is eligible only after at least one option image has
 actually flipped onto the subject display in that trial. Fixation acceptance alone does not unlock

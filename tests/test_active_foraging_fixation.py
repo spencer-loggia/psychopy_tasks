@@ -504,6 +504,30 @@ class ActiveForagingFixationTests(unittest.TestCase):
             self.assertEqual(delay["task_time_ns"], offset["task_time_ns"])
             self.assertEqual(int(choice["task_time_ns"]) - int(delay["task_time_ns"]), 300_000_000)
 
+    def test_delayed_choice_uses_the_opening_flip_for_buffered_touches_without_hold(self):
+        for delay, press_offset in itertools.product((.15, .30, .45), (-.003, 0, .003)):
+            with self.subTest(delay=delay, press_offset=press_offset):
+                go_after_first_dot = .95 + delay  # Two 250 ms images and three 150 ms dot intervals.
+                tone_times = []
+                result, events, metadata, _, window, _ = self.present(
+                    gated=False, isi=.15, duration=.25, choice_delay=delay, choice_time=1,
+                    buffered_touch=(go_after_first_dot + .004, go_after_first_dot + press_offset),
+                    on_choice_start=lambda: tone_times.append(time.perf_counter_ns()),
+                )
+                self.assertFalse(result[0])
+                go = window.flips[0] + round(go_after_first_dot * 1e9)
+                self.assertEqual(tone_times, [go])
+                self.assertEqual(next(e["timestamp_perf_ns"] for e in events if e["event"] == "choice_start"), go)
+                touches = [e["timestamp_perf_ns"] for e in events if e["event"] == "option_touch"]
+                if press_offset < 0:
+                    self.assertIsNone(result[1])
+                    self.assertEqual(touches, [])
+                    self.assertEqual(metadata["gray_flip_perf_ns"] - go, 1_000_000_000)
+                else:
+                    self.assertEqual(result[1]["chosen_index"], 1)
+                    self.assertEqual(touches, [go + round(press_offset * 1e9)])
+                    self.assertAlmostEqual(result[1]["reaction_time_s"], press_offset)
+
     def test_reference_keeps_identical_display_flips_and_choice_timing(self):
         info = dict(start_permutation=0, start_position=0, block_seed=22,
                     permutation=[dict(set_id="A", shape_index=2, color_index=1)])
@@ -1268,6 +1292,7 @@ class ActiveForagingFixationTests(unittest.TestCase):
                 result, events, metadata, _, _, _ = self.present(
                     hold_cue=True, setup_mouse=setup, stop_after_s=3,
                     sequential=sequential, memory=memory, gated=gated, accepted_after=.02, isi=.05,
+                    choice_delay=.45 if sequential or memory else None,
                     on_choice_start=lambda: choice_times.append(time.perf_counter_ns()),
                 )
                 self.assertFalse(result[0])

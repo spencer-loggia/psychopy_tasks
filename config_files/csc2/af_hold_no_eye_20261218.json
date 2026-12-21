@@ -81,7 +81,7 @@
   "iti": 0.75,
   "duration": 0.25,
   "num_afc": 2,
-  "choice_time": 2.0,
+  "choice_time": 1.5,
   "isi": 0.15,
   "choice_delay": 0.2,
   "fixed_positions": false,

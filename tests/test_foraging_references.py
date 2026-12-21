@@ -1,6 +1,7 @@
 """Experiment persistence, sampling and reward/log identity for reference options."""
 import csv
 import json
+import math
 import os
 import random
 from pathlib import Path
@@ -14,6 +15,7 @@ from unittest.mock import Mock, patch
 import numpy as np
 
 from bin import foraging_references as refs, stimulus_files
+from bin.afc_geometry import prepare_afc_placement
 from bin.afc_stimuli import load_afc_stimulus_space
 from bin.foraging_replay import STATE_KEY as REPLAY_KEY
 from bin.screen import ScreenGeometry
@@ -94,10 +96,62 @@ class ReferenceTests(unittest.TestCase):
         self.assertEqual(first_option(), (False, (10, 1)))
         self.assertEqual(first_option(), (False, (10, 1)))  # draw equals probability
         self.assertEqual(first_option(), (True, (20, 1)))
-        schedule.record_reveal(trial_num=4, timestamp_perf_ns=1, reward_level=2, message_logger=Mock())
+        schedule.record_reveal(trial_num=4, timestamp_perf_ns=1, reward_level=2, screen_px=(0, 0),
+                               position_cycle_reset=False, message_logger=Mock())
         self.assertEqual(first_option(), (True, (30, 1)))  # no choice required
         self.assertEqual(schedule.rng.random.call_count, 5)
         self.assertEqual(schedule.shown, 1)
+
+    def test_position_cycles_use_all_prior_reveals_and_reset_only_the_current_identity(self):
+        rows = [dict(set_id="A", shape_index=1, color_index=0),
+                dict(set_id="A", shape_index=2, color_index=0),
+                dict(set_id="B", shape_index=1, color_index=0)]
+        info = dict(start_position=0, start_permutation=0, block_seed=42, permutation=rows,
+                    position_history={"1,0": [[0, 0]], "2,0": [[401, 0]]})
+        schedule = refs.ReferenceSchedule(info, ref_prob=1, shape_ids=[10, 20, 30],
+                                          color_id_matrix=np.array([[1]]))
+        schedule.position_rng = Mock()
+        schedule.position_rng.choice.side_effect = lambda choices: choices[0]
+        grid = [(0, 0), (400, 0), (401, 0)]
+
+        def reveal(position, reset):
+            schedule.record_reveal(trial_num=1, timestamp_perf_ns=1, reward_level=2,
+                                   screen_px=position, position_cycle_reset=reset, message_logger=Mock())
+
+        self.assertEqual(schedule.choose_position(grid), ((401, 0), False))
+        reveal((401, 0), False)
+        self.assertEqual(schedule.choose_position(grid), ((0, 0), False))
+        reveal((0, 0), False)
+        self.assertEqual(schedule.choose_position(grid), ((0, 0), True))
+        self.assertEqual(schedule.position_history["1,0"], [[0, 0], (401, 0)])
+        reveal((0, 0), True)
+        self.assertEqual(schedule.position_history, {"1,0": [(0, 0)], "2,0": [[401, 0], (0, 0)]})
+        self.assertEqual(info["position_history"], {"1,0": [[0, 0]], "2,0": [[401, 0]]})
+
+    def test_reference_grid_keeps_other_options_in_their_configured_geometry(self):
+        for distribution, fixed in (("uniform", False), ("circle", False), ("circle", True)):
+            with self.subTest(distribution=distribution, fixed=fixed):
+                placement = prepare_afc_placement(
+                    fixed, 2, None, 400, (180, 180), (1600, 2560),
+                    display_margin=(200, 200, 600, 400), placement_distribution=distribution,
+                    choice_hitbox_scale=1.25, initiation_cue_position_px=(400, -650),
+                )
+                grid = refs.ReferenceGrid(placement)
+                grid.validate_gaze_radius(500)
+                self.assertGreater(len(grid.layouts), 1)
+                for point in grid.layouts:
+                    first, second = grid.sample(point)
+                    self.assertEqual(first, point)
+                    self.assertGreater(math.dist(first, second), 500)
+                    for x, y in (first, second):
+                        self.assertTrue(-510 <= x <= 510 and -790 <= y <= 590)
+                    if distribution == "uniform":
+                        for position in (first, second):
+                            self.assertGreaterEqual(math.dist(position, (400, -650)), 400)
+                    elif fixed:
+                        self.assertEqual(second, placement.fixed_positions_px[1])
+                    else:
+                        self.assertAlmostEqual(math.hypot(*second), 400)
 
     def test_decoded_collision_keeps_distinct_options_and_actual_rendered_ids(self):
         info = dict(start_position=0, start_permutation=0, block_seed=7,
@@ -223,6 +277,44 @@ class ReferenceExperimentTests(unittest.TestCase):
         self.assertEqual(info["num_shown"], 4)
         self.assertEqual(self.progress()["current_position"], 4)
 
+    def test_reference_positions_persist_across_blocks_and_restart_after_grid_exhaustion(self):
+        definition = self.root / "single_reference.csv"
+        definition.write_text("set_id,shape_index,color_index\nA,4,4\n")
+        self.config["reference"].update(ref_prob=1, definition=str(definition))
+        self.source.write_text(json.dumps(self.config))
+        placement = prepare_afc_placement(
+            False, 2, None, 400, (180, 180), (2200, 1400),
+            display_margin=(200, 200, 600, 400), placement_distribution="uniform",
+            initiation_cue_position_px=(400, -650),
+        )
+        grid = refs.ReferenceGrid(placement)
+        grid.prepare(0)
+        history = []
+        resets = 0
+        for count in (2, 20):
+            block = self.prepare()
+            info = json.loads(block.config_path.read_text())["reference_info"]
+            self.assertEqual(info["position_history"].get("4,4", []), history)
+            self.simulate(block, stop_at=count)
+            self.manager.finish_block(block)
+            self.manager.finish_block(block)
+            messages = read_table(block.output_dir / "message_log.tsv")
+            shown = [json.loads(row["message"].removeprefix(refs.EXPOSURE_PREFIX)) for row in messages
+                     if row["message"].startswith(refs.EXPOSURE_PREFIX)]
+            self.assertEqual(len(shown), count)
+            self.assertEqual(shown[0]["trial_num"], 2)  # First attempt had no visible option.
+            for exposure in shown:
+                position = exposure["screen_px"]
+                available = {p for p in grid.layouts if all(math.dist(p, q) > 400 for q in history)}
+                self.assertEqual(exposure.get("position_cycle_reset", False), not available)
+                self.assertIn(tuple(position), available or grid.layouts)
+                if not available:
+                    resets += 1
+                    history.clear()
+                history.append(position)
+            self.assertEqual(self.progress()["position_history"], {"4,4": history})
+        self.assertGreater(resets, 0)
+
     def test_probability_one_preserves_order_across_partial_exact_and_multiple_wraps(self):
         self.config["reference"]["ref_prob"] = 1
         with Path(self.config["reference"]["definition"]).open(newline="") as stream:
@@ -342,6 +434,8 @@ class ReferenceExperimentTests(unittest.TestCase):
             self.assertEqual(row["reference_set_id"], ref["set_id"])
             for name in ("shape", "color", "lum"):
                 self.assertEqual(int(row[f"{name}_0"]), event[name + "_index"])
+            for axis, value in zip("xy", event["screen_px"]):
+                self.assertAlmostEqual(float(row[f"option_0_{axis}"]), value)
             identity = tuple(event[name + "_index"] for name in ("shape", "color", "lum"))
             self.assertTrue(any(r["message"].startswith(
                 f"trial_loaded trial_num={trial} trial_option_meta=[{identity},") for r in messages))

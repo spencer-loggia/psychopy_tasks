@@ -124,8 +124,8 @@ def _sample_arc_angle(arcs, total_length, rng):
 
 def _has_overlap(
     position_px: Tuple[float, float],
-    placed_px: List[Tuple[float, float]],
-    stim_size: Tuple[int, int],
+    placed_px: Sequence[Tuple[float, float]],
+    stim_size: Tuple[float, float],
 ) -> bool:
     stim_w, stim_h = float(stim_size[0]), float(stim_size[1])
     return any(
@@ -216,18 +216,32 @@ class AFCPlacement:
             )
         return clearance
 
-    def sample(self, *, rng=None, max_attempts=2000, min_center_distance_px=0.0) -> List[Tuple[float, float]]:
+    def sample(self, *, rng=None, max_attempts=2000, min_center_distance_px=0.0,
+               first_position=None) -> List[Tuple[float, float]]:
         """Keep hit boxes separate and optionally enforce a strict center distance.
 
         The distance is in participant pixels and can change at each trial.
         For two uniform options, draw each center independently in the safe
         region and reject the entire pair on conflict. This gives equal density
         over valid ordered pairs without moving either point to a boundary.
-        Zero preserves the original draw order and hit-box-only checks.
+        An optional first center is supplied by the caller within the safe
+        center bounds, and stays fixed while the other options are sampled.
         """
         clearance = self._center_clearance(min_center_distance_px)
+        size = self.separation_size or self.stim_size
         if self.fixed_positions_px is not None:
-            return list(self.fixed_positions_px)
+            if first_position is None:
+                return list(self.fixed_positions_px)
+            remaining = self.fixed_positions_px[1:]
+            if _has_overlap(first_position, remaining, size) or (
+                clearance and any(math.dist(first_position, p) <= clearance for p in remaining)
+            ):
+                raise RuntimeError("First position conflicts with the fixed option positions")
+            return [first_position, *remaining]
+        positions = [] if first_position is None else [first_position]
+        pinned_count = len(positions)
+        if pinned_count == self.num_afc:
+            return positions
 
         rng = rng if rng is not None else random
         uniform = self.placement_distribution == "uniform"
@@ -236,8 +250,6 @@ class AFCPlacement:
             exclusion_radius_squared = self.exclusion_radius * self.exclusion_radius
         else:
             total_length = sum(stop - start for start, stop in self.valid_arcs)
-        size = self.separation_size or self.stim_size
-        positions = []
         blocked = 0
         for _ in range(max_attempts):
             if uniform:
@@ -254,12 +266,11 @@ class AFCPlacement:
             if _has_overlap(candidate, positions, size) or (
                 clearance and any(math.dist(candidate, p) <= clearance for p in positions)
             ):
-                # Redraw a rejected pair together to avoid favoring option 1
-                # near the center. For larger sets, restart a stranded layout
-                # after repeated rejections without resetting the total budget.
+                # Redraw an unanchored pair together. For larger sets, restart
+                # a stranded layout within the same overall attempt budget.
                 blocked += 1
-                if clearance and (self.num_afc == 2 or blocked >= 32):
-                    positions.clear()
+                if (clearance and self.num_afc == 2) or ((clearance or pinned_count) and blocked >= 32):
+                    del positions[pinned_count:]
                     blocked = 0
                 continue
             positions.append(candidate)

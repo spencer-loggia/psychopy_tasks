@@ -67,7 +67,7 @@ from bin.afc_stimuli import (
     validate_luminance_levels,
 )
 from bin.foraging_references import (
-    ReferenceSchedule, plan_references, reference_luminance_levels, reference_probability,
+    ReferenceGrid, ReferenceSchedule, plan_references, reference_luminance_levels, reference_probability,
 )
 from bin.frame_timing import (
     DEFAULT_FLIP_SUBMISSION_LEAD_FRACTION,
@@ -694,9 +694,13 @@ def run_task(
             initiation_cue_position_px=initiation_cue_center_position or (0, 0),
             fixed_layout_rotation_degrees=stimulus_rotation_degrees,
         )
+        reference_grid = ReferenceGrid(placement) if references is not None else None
         if dot_fixation_gate is not None:
-            placement.validate_gaze_radius(fixation_window_radius)
-            pump_control.settings.request_validators["fixation_window_radius"] = placement.validate_gaze_radius
+            validate_radius = (reference_grid or placement).validate_gaze_radius
+            validate_radius(fixation_window_radius)
+            pump_control.settings.request_validators["fixation_window_radius"] = validate_radius
+        elif reference_grid is not None:
+            reference_grid.prepare(0.0)
     except ValueError as exc:
         msg_logger.log("ERROR", str(exc))
         _close_display_and_logs()
@@ -1008,7 +1012,8 @@ def run_task(
             if onset is not None:
                 return references.record_reveal(
                     trial_num=trial_num, timestamp_perf_ns=onset,
-                    reward_level=reward_map[trial_options[0]], message_logger=msg_logger,
+                    reward_level=reward_map[trial_options[0]], screen_px=positions[0],
+                    position_cycle_reset=position_cycle_reset, message_logger=msg_logger,
                 )
         return ""
 
@@ -1124,7 +1129,12 @@ def run_task(
 
             trial_delay = delay_rng.choice(delays) if len(delays) > 1 else delays[0]
             spacing = placement.gaze_spacing_px(trial_fixation_radius) if gate_enabled else 0.0
-            positions = placement.sample(min_center_distance_px=spacing)
+            if has_reference:
+                reference_grid.prepare(spacing)
+                reference_position, position_cycle_reset = references.choose_position(reference_grid.layouts)
+                positions = reference_grid.sample(reference_position)
+            else:
+                positions = placement.sample(min_center_distance_px=spacing)
 
             for i, pos in enumerate(positions, start=1):
                 msg_logger.log("INFO", f"position_assigned trial_num={trial_num} option_num={i} screen_px={pos}")

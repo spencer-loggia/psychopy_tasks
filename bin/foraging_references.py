@@ -5,6 +5,7 @@ import csv
 import hashlib
 import io
 import json
+import math
 from operator import itemgetter
 from pathlib import Path
 import random
@@ -20,8 +21,21 @@ from bin.stimulus_files import load_color_palette, load_shape_definitions
 
 STATE_KEY = "active_foraging_reference"
 EXPOSURE_PREFIX = "reference_option "
+REFERENCE_GRID_MAX_SPACING_PX = 200
+REFERENCE_EXCLUSION_RADIUS_PX = 400
 _FIELDS = ("set_id", "shape_index", "color_index")
 _identity = itemgetter(*_FIELDS)
+
+
+def _position_key(row):
+    return f"{row['shape_index']},{row['color_index']}"
+
+
+def _record_position(history, exposure):
+    key = _position_key(exposure)
+    if exposure.get("position_cycle_reset"):
+        history[key] = []
+    history.setdefault(key, []).append(exposure["screen_px"])
 
 
 def reference_luminance_levels(
@@ -106,6 +120,7 @@ def plan_references(config: dict, state: dict | None, working_dir: Path, *, bloc
         saved = None
     info = plan_order(rows, progress, identity=_identity, seed=config.get("seed"),
                       block_num=block_num, saved=saved if saved and saved.get("permutation") else None)
+    info["position_history"] = (saved or progress).get("position_history", {})
     # Only experiment state needs the full predicted distribution.
     info["frequency_correction"] = {k: v for k, v in correction.items() if k != "expected_probabilities"}
     if state is not None:
@@ -114,7 +129,62 @@ def plan_references(config: dict, state: dict | None, working_dir: Path, *, bloc
 
 
 def finish_references(progress: dict, info: dict, message_log: Path) -> None:
-    finish_order(progress, info, message_log, identity=_identity, prefix=EXPOSURE_PREFIX)
+    receipts = finish_order(progress, info, message_log, identity=_identity, prefix=EXPOSURE_PREFIX)
+    for exposure in receipts:
+        # A block produced before spatial scheduling has no position receipt.
+        if "screen_px" in exposure:
+            _record_position(progress.setdefault("position_history", {}), exposure)
+
+
+class ReferenceGrid:
+    """Prepare valid first-option centers and a fallback layout for each."""
+
+    def __init__(self, placement):
+        self.placement = placement
+        left, bottom, right, top = placement.center_bounds
+        self.points = tuple(
+            (x, y) for x in self._axis(left, right) for y in self._axis(bottom, top)
+            if placement.exclusion_center is None
+            or math.dist((x, y), placement.exclusion_center) >= placement.exclusion_radius
+        )
+        self.spacing = None
+        self.layouts = {}
+
+    @staticmethod
+    def _axis(start, stop):
+        intervals = max(1, math.ceil((stop - start) / REFERENCE_GRID_MAX_SPACING_PX))
+        step = (stop - start) / intervals
+        return [start + i * step for i in range(intervals)] + [stop]
+
+    def prepare(self, spacing):
+        if spacing == self.spacing:
+            return
+        rng = random.Random(0)
+        layouts = {}
+        for point in self.points:
+            try:
+                layouts[point] = self.placement.sample(
+                    rng=rng, first_position=point, min_center_distance_px=spacing, max_attempts=256,
+                )
+            except RuntimeError:
+                continue
+        if not layouts:
+            raise ValueError("No reference grid positions can accommodate the other options")
+        self.layouts = layouts
+        self.spacing = spacing
+
+    def validate_gaze_radius(self, radius):
+        self.placement.validate_gaze_radius(radius)
+        self.prepare(self.placement.gaze_spacing_px(radius))
+
+    def sample(self, point):
+        try:
+            return self.placement.sample(
+                first_position=point, min_center_distance_px=self.spacing, max_attempts=32,
+            )
+        except RuntimeError:
+            # Use the prepared safe layout if the short random draw runs out.
+            return self.layouts[point].copy()
 
 
 class ReferenceSchedule:
@@ -124,6 +194,8 @@ class ReferenceSchedule:
         self.order = ReferenceOrder(info, _identity)
         self.ref_prob = ref_prob
         self.rng = random.Random(f"reference-decisions:{self.order.seed}")
+        self.position_rng = random.Random(f"reference-positions:{self.order.seed}")
+        self.position_history = {key: list(points) for key, points in info.get("position_history", {}).items()}
         self.shown = 0
         levels, n_colors = color_id_matrix.shape
         validate_rows(self.order.permutation, n_shapes=len(shape_ids), n_colors=n_colors)
@@ -154,13 +226,25 @@ class ReferenceSchedule:
         preloaded[pair] = images[pair]
         return True
 
-    def record_reveal(self, *, trial_num, timestamp_perf_ns, reward_level, message_logger):
+    def choose_position(self, grid):
+        """Propose a center and defer any cycle reset until the reveal."""
+        prior = self.position_history.get(_position_key(self.order.current), ())
+        available = [point for point in grid if all(
+            math.dist(point, previous) > REFERENCE_EXCLUSION_RADIUS_PX for previous in prior
+        )]
+        return self.position_rng.choice(available or list(grid)), not available
+
+    def record_reveal(self, *, trial_num, timestamp_perf_ns, reward_level, screen_px,
+                      position_cycle_reset, message_logger):
         row = self.order.current
         _, (_, _, lum) = self.stimuli[_identity(row)]
         exposure = dict(row, ref_index=self.shown, trial_num=trial_num, option_num=1,
-                        lum_index=lum, reward_level=reward_level)
+                        lum_index=lum, reward_level=reward_level, screen_px=screen_px)
+        if position_cycle_reset:
+            exposure["position_cycle_reset"] = True
         message_logger.log("INFO", EXPOSURE_PREFIX + json.dumps(exposure),
                            timestamp_perf_ns=timestamp_perf_ns)
+        _record_position(self.position_history, exposure)
         self.shown += 1
         self.order.advance()
         return row["set_id"]

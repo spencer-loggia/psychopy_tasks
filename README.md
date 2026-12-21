@@ -1924,9 +1924,15 @@ each line is at most 0.190 after Gaussian smoothing with σ = 0.75 bins on both 
 
 - Each attempt independently replaces option 1 with probability `reference.ref_prob` (0 to 1). The number
   shown varies by block. Disabled or missing `reference.enabled`, or a probability of zero, preserves the original
-  frequency map and reference position.
+  frequency map and option placement.
 - The launcher reshuffles the CSV each cycle. Each definition has its own history and position in
   `state.json` under `active_foraging_reference`. Shape and color indices are zero-based.
+- Reference option centers are sampled from a screen-aligned grid with spacing of at most 200 participant-view
+  pixels. The grid respects image margins, the uniform-mode initiation-cue exclusion, and the space required
+  for the other options. A center must be more than 400 px from every visible presentation of that shape–color
+  pair in its current position cycle. When the grid is exhausted for that pair, the next visible presentation
+  starts a fresh cycle. The launcher saves each pair's current cycle in `position_history` at block close,
+  keyed by `"shape_index,color_index"` with `[x, y]` centers. Each `reference_option` message includes `screen_px`.
 - `reference.luminance_levels` optionally limits reference options to a non-empty list of zero-based palette
   indices. The task samples uniformly from the distinct allowed indices and preloads one image per reference
   row per block. When omitted, references use the same luminance choices as ordinary options.

@@ -35,7 +35,7 @@ def _positive_setting(value, name):
 def validate_dot_fixation_config(
     wait_for_saccade_on_dot, *, isi, eye_tracking_enabled,
     fixation_criteria_s, fixation_window_radius, saccade_wait_timeout_s,
-    require_saccade_to_all_options=True, sequential=True,
+    require_saccade_to_all_options=True, sequential=True, interval_field="isi",
 ):
     """Reject an enabled gate without visible dots, tracking, or valid limits."""
     if not isinstance(wait_for_saccade_on_dot, bool):
@@ -46,7 +46,7 @@ def validate_dot_fixation_config(
         return
     if not eye_tracking_enabled:
         raise ValueError("wait_for_saccade_on_dot requires eye_tracking.enabled=true")
-    _positive_setting(isi, "isi when wait_for_saccade_on_dot=true")
+    _positive_setting(isi, f"{interval_field} when wait_for_saccade_on_dot=true")
     _positive_setting(fixation_criteria_s, "fixation_criteria_s")
     _positive_setting(fixation_window_radius, "fixation_window_radius")
     if saccade_wait_timeout_s is not None:
@@ -66,7 +66,7 @@ class DotFixationGate:
     """
 
     def __init__(self, settings, *, fixation_criteria_s, fixation_window_radius,
-                 sustained=False, blink_tolerance_s=0):
+                 sustained=False, blink_tolerance_s=0, allow_blink_prefix=False):
         self.fixation_criteria_s = _positive_setting(fixation_criteria_s, "fixation_criteria_s")
         self.fixation_window_radius = _positive_setting(fixation_window_radius, "fixation_window_radius")
         try:
@@ -79,6 +79,7 @@ class DotFixationGate:
             raise ValueError("blink_tolerance_s must be non-negative and finite")
         self._calibration = replace(settings.calibration)
         self._max_gap_s = settings.uart.max_sample_age_s
+        self._blink_prefix_grace_s = min(self.blink_tolerance_s, self._max_gap_s) if allow_blink_prefix else 0
         self.recalibration = OffsetRecalibration(settings.calibration, max_gap_s=self._max_gap_s)
         self._automatic_recalibration = settings.automatic_recalibration
         self._recalibrated_targets = set()
@@ -95,6 +96,7 @@ class DotFixationGate:
         self._accepted_index = None
         self._break_latched = False
         self._blink_started_s = None
+        self._pending_blink_s = None
         self._blink_periods = ()
         self.last_sample_perf_s = None
         self.break_perf_s = None
@@ -123,6 +125,7 @@ class DotFixationGate:
             self._accepted_index = None
             self._break_latched = False
             self._blink_started_s = None
+            self._pending_blink_s = None
             self._blink_periods = ()
             self.last_sample_perf_s = None
             self.break_perf_s = None
@@ -173,6 +176,33 @@ class DotFixationGate:
                 ) <= self.fixation_window_radius + FIXATION_RADIUS_EPSILON_PX
                 blink = (not state.valid and state.rejection_reason == "blink"
                          and self.blink_tolerance_s > 0)
+                pending = self._pending_blink_s
+                if pending is not None:
+                    if continuous and same_sample and state.rejection_reason == "lost":
+                        return
+                    if (not self._break_latched and continuous and blink
+                            and state.timestamp_perf_s <= pending + self._blink_prefix_grace_s):
+                        # The tracker confirmed a second nondetection. Its
+                        # blink started with the preceding unmarked frame.
+                        self._blink_started_s = pending
+                        self._blink_periods = self._blink_periods[:-1] + ((pending, None),)
+                        self._pending_blink_s = None
+                    else:
+                        self._break_latched = True
+                        self.break_perf_s = pending
+                        self._pending_blink_s = None
+                        self.last_sample_perf_s = state.timestamp_perf_s
+                        return
+                elif (
+                    self._blink_prefix_grace_s and not self._break_latched and self._blink_started_s is None
+                    and continuous and not same_sample and state.camera_time_ns > 0
+                    and not state.valid and state.rejection_reason == "lost"
+                ):
+                    # One fresh raw pupil nondetection can precede BLINK.
+                    # It cannot authorize a new image or reward in the meantime.
+                    self._pending_blink_s = state.timestamp_perf_s
+                    self.last_sample_perf_s = state.timestamp_perf_s
+                    return
                 if blink and self._blink_started_s is None:
                     self._blink_started_s = state.timestamp_perf_s
                 # The first blink anchors one deadline. Later blink frames,
@@ -217,6 +247,16 @@ class DotFixationGate:
             for onset, recovery in self._blink_periods
         )
 
+    def exposure_loss(self, start_s, end_s):
+        """Read blink evidence, including a pupil loss awaiting confirmation."""
+        # Confirmation publishes the backdated blink before clearing pending.
+        pending = self._pending_blink_s
+        if self.blink_overlaps(start_s, end_s):
+            return "blink"
+        if pending is not None and pending < end_s:
+            return "unconfirmed_loss"
+        return None
+
     def try_set_window_radius(self, radius, *, now_s):
         """Apply a live radius without waiting for eye acquisition.
 
@@ -233,7 +273,7 @@ class DotFixationGate:
             if radius == self.fixation_window_radius:
                 return False
             # Re-evaluate a radius edit on fresh gaze after a tolerated blink.
-            if self._blink_started_s is not None and not self._break_latched:
+            if (self._blink_started_s is not None or self._pending_blink_s is not None) and not self._break_latched:
                 return None
             self.fixation_window_radius = radius
             if not (self._sustained and self._accepted_index is not None):
@@ -281,6 +321,9 @@ class DotFixationGate:
         if self._break_latched:
             return None
         if not self._lock.acquire(blocking=False):
+            pending = self._pending_blink_s
+            if pending is not None:
+                return FIXATION_BLINK if now_s <= pending + self._blink_prefix_grace_s else None
             blink_start = self._blink_started_s
             if blink_start is not None and now_s > blink_start + self.blink_tolerance_s:
                 return None
@@ -290,6 +333,13 @@ class DotFixationGate:
             return FIXATION_UNAVAILABLE
         try:
             if self._break_latched:
+                return None
+            pending = self._pending_blink_s
+            if pending is not None:
+                if now_s <= pending + self._blink_prefix_grace_s:
+                    return FIXATION_BLINK
+                self.break_perf_s = pending
+                self._break_latched = True
                 return None
             if self._sustained and self._accepted_index is not None:
                 sample_s = self._last_state.timestamp_perf_s
@@ -351,6 +401,7 @@ class DotFixationGate:
             self._confirmed_windows.clear()
             self._break_latched = False
             self._blink_started_s = None
+            self._pending_blink_s = None
             self.break_perf_s = None
             self.recalibration.reset_history()
         finally:

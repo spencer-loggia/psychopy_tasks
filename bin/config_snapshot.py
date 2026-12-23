@@ -164,7 +164,10 @@ def build_task_config_snapshot(
         if result.get("self_initiation", default_initiation) is False:
             _drop(result, _INITIATION_KEYS)
             isi = result.get("isi", 0.0 if task == "match2cue" else 0.5)
-            if isinstance(isi, (int, float)) and not isinstance(isi, bool) and isi == 0:
+            dot_interval = result.get("dot_interval", "isi") if task == "active_foraging" else "isi"
+            if dot_interval == "isi":
+                dot_interval = isi
+            if isinstance(dot_interval, (int, float)) and not isinstance(dot_interval, bool) and dot_interval == 0:
                 # Without initiation or pre-stimulus dots this color is never
                 # drawn; ordinary/preview hidden dots use dot_color instead.
                 result.pop("init_dot_color", None)

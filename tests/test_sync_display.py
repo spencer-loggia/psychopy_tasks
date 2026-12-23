@@ -1,6 +1,7 @@
 import ctypes
 import datetime as dt
 import math
+from pathlib import Path
 import sys
 import types
 import unittest
@@ -432,6 +433,7 @@ class EventDrivenSyncDisplayTests(unittest.TestCase):
         return round(self.now * 1_000_000_000)
 
     def test_markers_share_the_task_swap_without_a_copy_or_an_overdue_random_edge(self):
+        self.bar._clock = lambda: self.clock_ns() + 25_000
         self.bar.start()
         self.now += 2
         self.win.flip()
@@ -455,6 +457,7 @@ class EventDrivenSyncDisplayTests(unittest.TestCase):
 
         self.assertEqual([r.task_event for r in records], ["option_1_on", "option_1_off"])
         self.assertEqual([r.actual_perf_ns for r in records], [onset.actual_perf_ns, offset.actual_perf_ns])
+        self.assertEqual([r.gpio_perf_ns - r.actual_perf_ns for r in records], [25_000, 25_000])
         self.assertEqual([call.args[2] for call in self.gpio.gpio_write.call_args_list], [1, 0])
         self.messages.log.assert_has_calls([
             unittest.mock.call("INFO", "sync_task_transition transition_num=1 event=option_1_on",
@@ -672,6 +675,55 @@ class SyncDisplayConfigurationTests(unittest.TestCase):
         platform = patch("bin.sync_display.is_raspberry_pi", return_value=False)
         self.is_raspberry_pi = platform.start()
         self.addCleanup(platform.stop)
+
+    def test_pi5_claims_only_the_rp1_header_controller(self):
+        self.is_raspberry_pi.return_value = True
+        for number in (0, 4, 15):
+            with self.subTest(number=number):
+                devices = [Path("/dev") / f"gpiochip{idx}" for idx in sorted({0, number})]
+                gpio = types.SimpleNamespace(
+                    gpiochip_open=Mock(side_effect=lambda idx: 100 + idx),
+                    gpio_get_chip_info=Mock(side_effect=lambda handle: [
+                        0, 54, f"gpiochip{handle - 100}",
+                        "pinctrl-rp1" if handle == 100 + number else "gpio-brcmstb",
+                    ]),
+                    gpio_claim_output=Mock(return_value=0), gpiochip_close=Mock(),
+                )
+                logger = Mock()
+                with (
+                    patch.dict(sys.modules, {"lgpio": gpio}),
+                    patch("bin.sync_display.raspberry_pi_model", return_value="Raspberry Pi 5 Model B Rev 1.1"),
+                    patch("bin.sync_display.Path.glob", return_value=devices),
+                    patch("bin.sync_display.SyncBar") as bar,
+                    patch("bin.sync_display.SyncDisplay"),
+                    patch("bin.sync_display.frame_timing.set_background_presenter"),
+                ):
+                    configure_sync_bar(FakeWindow(), {"enabled": True, "sync_pin": 16}, msg_logger=logger)
+                gpio.gpio_claim_output.assert_called_once_with(100 + number, 16, 0)
+                self.assertEqual(bar.call_args.kwargs["gpio_chip"], 100 + number)
+                if number:
+                    gpio.gpiochip_close.assert_called_once_with(100)
+                else:
+                    gpio.gpiochip_close.assert_not_called()
+                logger.log.assert_called_once_with("INFO", f"sync_gpio_ready pin=16 chip={number}")
+
+    def test_pi5_fails_closed_if_rp1_is_missing(self):
+        self.is_raspberry_pi.return_value = True
+        gpio = types.SimpleNamespace(
+            gpiochip_open=Mock(return_value=4), gpio_get_chip_info=Mock(return_value=[0, 32, "gpiochip0", "gpio-brcmstb"]),
+            gpio_claim_output=Mock(), gpiochip_close=Mock(),
+        )
+        with (
+            patch.dict(sys.modules, {"lgpio": gpio}),
+            patch("bin.sync_display.raspberry_pi_model", return_value="Raspberry Pi 5 Model B Rev 1.1"),
+            patch("bin.sync_display.Path.glob", return_value=[Path("/dev/gpiochip0")]),
+            patch("bin.sync_display.SyncBar") as bar,
+        ):
+            with self.assertRaisesRegex(RuntimeError, "pinctrl-rp1"):
+                configure_sync_bar(FakeWindow(), {"enabled": True, "sync_pin": 16})
+        gpio.gpiochip_close.assert_called_once_with(4)
+        gpio.gpio_claim_output.assert_not_called()
+        bar.assert_not_called()
 
     def test_raspberry_pi_gpio_setup_failure_stops_before_display_startup(self):
         self.is_raspberry_pi.return_value = True

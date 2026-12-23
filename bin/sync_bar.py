@@ -236,7 +236,8 @@ class SyncBar:
         return math.inf if self._next_perf_ns is None else self._next_perf_ns / 1_000_000_000
 
     def prepare_flip(self, target_perf_s: float | None = None, *, allow_random=True,
-                     task_transition: tuple[str | None, int | None, int] | None = None) -> bool:
+                     task_transition: tuple[str | None, int | None, int] | None = None,
+                     flip_capture: dict[str, int] | None = None) -> bool:
         """Draw the overlay last and arm at most one inversion for this swap.
 
         ``target_perf_s`` is the expected time of the imminent display refresh.
@@ -268,7 +269,7 @@ class SyncBar:
                 phase = self.phase ^ 1
                 next_interval_ns = self._interval_ns()
             if phase is not None:
-                self.win.callOnFlip(self._on_flip, requested_ns, next_interval_ns, phase, task_event)
+                self.win.callOnFlip(self._on_flip, requested_ns, next_interval_ns, phase, task_event, flip_capture)
                 self._pending = True
                 self._pending_phase = phase
         draw_phase = self._pending_phase if self._pending else self.phase
@@ -282,10 +283,12 @@ class SyncBar:
         return self._pending
 
     def _on_flip(self, requested_ns: int, next_interval_ns: int, phase: int,
-                 task_event: str | None = None) -> None:
+                 task_event: str | None = None, flip_capture: dict[str, int] | None = None) -> None:
         if self._closed:
             return
-        actual_ns = self._clock()
+        actual_ns = flip_capture.get("actual_perf_ns") if flip_capture is not None else None
+        if actual_ns is None:
+            actual_ns = self._clock()
         changed = phase != self.phase
         self.phase = phase
         if self._word_bits and self._word_index == 0:

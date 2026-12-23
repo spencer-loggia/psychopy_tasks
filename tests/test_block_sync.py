@@ -77,6 +77,25 @@ class BlockSyncTests(unittest.TestCase):
             win._neuro_tasks_finish_sync()
         self.assertEqual(events, ['display_setup', 'eye', 'video', 'eye', 'header'])
 
+    def test_partial_header_has_protocol_receipt(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            logs = SimpleNamespace(session_dir=Path(tmp), eye_tracking=None,
+                                   session_clock=SimpleNamespace(started_at=dt.datetime(2026, 12, 23)))
+            protocol_path = logs.session_dir / "sync_protocol.json"
+
+            def configure(*args, **kwargs):
+                self.assertFalse(protocol_path.exists())
+                kwargs["before_start"]()
+                raise RuntimeError("GPIO failed during header")
+
+            with patch("bin.sync_display.configure_sync_bar", side_effect=configure):
+                with self.assertRaisesRegex(RuntimeError, "GPIO failed during header"):
+                    configure_task_sync(SimpleNamespace(), {"enabled": True}, session_logs=logs)
+
+            protocol = json.loads(protocol_path.read_text())
+            self.assertIs(protocol["start_complete"], False)
+            self.assertIs(protocol["end_complete"], False)
+
     def test_footer_finishes_once_before_eye_and_log_shutdown(self):
         with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ,{},clear=True):
             logs=SessionLogBundle(output_root=tmp, task_name='active_foraging',config_name='sync')
@@ -91,7 +110,9 @@ class BlockSyncTests(unittest.TestCase):
                 tracker.wait_until_ready.assert_called_once()
                 self.assertEqual(configure.call_args.kwargs['experiment_number'],0)
                 protocol=logs.session_dir/'sync_protocol.json'
-                self.assertFalse(json.loads(protocol.read_text())['end_complete'])
+                written = json.loads(protocol.read_text())
+                self.assertTrue(written['start_complete'])
+                self.assertFalse(written['end_complete'])
                 logs.close()
                 win._neuro_tasks_finish_sync()
                 self.assertEqual(events,['footer','stop_samples','stop_tracker'])

@@ -144,6 +144,73 @@ class ActiveForagingTaskTests(unittest.TestCase):
             with self.subTest(delay=delay), tempfile.TemporaryDirectory() as tmp:
                 self._exercise_task(Path(tmp), True, True, placement_options={"choice_delay": delay})
 
+    def test_isi_config_and_command_line_accept_scalar_and_uniform_slots(self):
+        for value, cli, expected in ((.15, [], .15), ([.1, .15, .2], [], [.1, .15, .2]),
+                                     (.1, ["--isi", ".2", ".3"], [.2, .3]),
+                                     (.1, ["--isi", ".2"], .2)):
+            with self.subTest(value=value, cli=cli):
+                task = load_task()
+                path = Path("config_files/csc2/af_ephys_20261218.json")
+                config = json.loads(path.read_text())
+                config["isi"] = value
+                config["screens"] = {"main": 0, "experimenter": 1}
+                with patch.object(sys, "argv", ["active_foraging", "--config", str(path), *cli]), \
+                        patch.object(task, "load_config", return_value=config), \
+                        patch.object(task, "load_eye_tracking_settings", return_value=None), \
+                        patch.object(task, "run_task", return_value="done") as run:
+                    task.main()
+                self.assertEqual(run.call_args.kwargs["isi"], expected)
+
+    def test_sampled_isi_is_logged_once_for_completed_failed_and_stopped_trials(self):
+        for dot_interval in ("isi", [.053, .111, .172]):
+            for stop in (None, "trial", "outcome"):
+                with self.subTest(dot_interval=dot_interval, stop=stop), tempfile.TemporaryDirectory() as tmp:
+                    self._exercise_task(Path(tmp), True, True, placement_options={
+                        "isi": [.103, .157, .211, .211], "dot_interval": dot_interval,
+                    }, hold_failure=True, stop=stop)
+
+    def test_dot_interval_config_and_cli_accept_link_scalar_and_list(self):
+        for configured, cli, expected in ((None, [], "isi"), ("isi", [], "isi"), (.25, [], .25),
+                                          ([.1, .2], [], [.1, .2]), (.25, ["--dot_interval", "isi"], "isi"),
+                                          (.25, ["--dot_interval", ".1", ".3"], [.1, .3])):
+            with self.subTest(configured=configured, cli=cli):
+                task = load_task()
+                path = Path("config_files/csc2/af_ephys_20261218.json")
+                config = json.loads(path.read_text())
+                config.pop("dot_interval", None)
+                if configured is not None:
+                    config["dot_interval"] = configured
+                config["screens"] = {"main": 0, "experimenter": 1}
+                with patch.object(sys, "argv", ["active_foraging", "--config", str(path), *cli]), \
+                        patch.object(task, "load_config", return_value=config), \
+                        patch.object(task, "load_eye_tracking_settings", return_value=None), \
+                        patch.object(task, "run_task", return_value="done") as run:
+                    task.main()
+                self.assertEqual(run.call_args.kwargs["dot_interval"], expected)
+
+    def test_daq_startup_failure_stops_before_opening_an_ephys_window(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            task = load_task()
+            task.utils.split_background_from_palette.return_value = (128, 128, 128), {1: (255, 0, 0)}
+            task.utils.load_shape_definitions.return_value = {1: Path("shape.svg")}
+            task.DAQC2DigitalOutputs = Mock()
+            task.DAQC2DigitalOutputs.return_value.open.side_effect = OSError("DAQC2 unavailable")
+            frequency, rewards = Path(tmp) / "frequency.csv", Path(tmp) / "rewards.csv"
+            frequency.write_text("frequency\n1\n")
+            rewards.write_text("reward\n1\n")
+            with self.assertRaisesRegex(OSError, "DAQC2 unavailable"):
+                task.run_task(
+                    colors_tsv="colors.tsv", shapes_tsv="shapes.tsv", n_trials=1, num_afc=1,
+                    duration=.25, choice_time=1.5, iti=.75, isi=.15,
+                    init_dot_color=None, dot_size=40, dot_color=(50, 50, 50),
+                    output_dir=str(Path(tmp) / "logs"), subject="Test", image_size=(180, 180),
+                    freq_space_tsv={"Test": str(frequency)}, reward_space_tsv={"Test": str(rewards)},
+                    raspi=True,
+                )
+            task.utils.setup_task_window.assert_not_called()
+            messages = next((Path(tmp) / "logs").rglob("message_log.tsv")).read_text()
+            self.assertIn("DAQC2 DOUT initialization failed: DAQC2 unavailable", messages)
+
     def test_placement_distribution_defaults_and_cli_override_reach_task(self):
         path = Path(__file__).resolve().parents[1] / "config_files/csc2/af_classic_eyetrack_20261106.json"
         for configured, cli, expected in (
@@ -298,8 +365,11 @@ class ActiveForagingTaskTests(unittest.TestCase):
 
     def test_invalid_dot_fixation_dependencies_fail_before_starting_resources(self):
         from bin.eye_tracking_config import EyeTrackingSettings
-        for isi, settings, message in ((0.0, EyeTrackingSettings(), "isi"), (0.1, None, "eye_tracking")):
-            with self.subTest(isi=isi, enabled=settings is not None):
+        for isi, dot_interval, settings, message in (
+            (0.0, "isi", EyeTrackingSettings(), "isi"), ([.1, 0], "isi", EyeTrackingSettings(), "isi"),
+            (.1, [0, .2], EyeTrackingSettings(), "dot_interval"), (0.1, "isi", None, "eye_tracking"),
+        ):
+            with self.subTest(isi=isi, dot_interval=dot_interval, enabled=settings is not None):
                 task = load_task()
                 with patch.object(task, "SessionLogBundle") as logs, self.assertRaisesRegex(ValueError, message):
                     task.run_task(
@@ -308,10 +378,15 @@ class ActiveForagingTaskTests(unittest.TestCase):
                         init_dot_color=None, dot_size=10, dot_color=(128, 128, 128),
                         output_dir="unused", subject="Test", freq_space_tsv={"Test": "unused"},
                         reward_space_tsv={"Test": "unused"},
-                        wait_for_saccade_on_dot=True, eye_tracking_config=settings,
+                        wait_for_saccade_on_dot=True, eye_tracking_config=settings, dot_interval=dot_interval,
                     )
                 logs.assert_not_called()
                 task.utils.setup_task_window.assert_not_called()
+
+    def test_gaze_gating_accepts_zero_gap_and_explicit_positive_dot_interval(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self._exercise_task(Path(tmp), True, True, change_fixation=True,
+                                placement_options={"isi": 0, "dot_interval": .15})
 
     def test_all_modes_keep_full_iti_after_fixed_reward_or_replacement_timeout(self):
         for sequential, memory in ((False, False), (False, True), (True, False), (True, True)):
@@ -383,7 +458,8 @@ class ActiveForagingTaskTests(unittest.TestCase):
     def _exercise_task(self, root, sequential, memory, *, gap=0.1,
                        image_size=(10, 10), output_rotation="normal", placement_options=None,
                        change_pulse=False, saccade_timeout=False, change_fixation=False, hold_failure=False,
-                       with_preview=False, tone_enabled=False, sync_override=False, sync_enabled=True):
+                       with_preview=False, tone_enabled=False, sync_override=False, sync_enabled=True,
+                       stop=None):
         task = load_task()
         tone_factory = task.ChoicePeriodTone = Mock()
         control = PumpPulseControl(0.25, fixation_window_radius=150 if change_fixation else None)
@@ -393,6 +469,14 @@ class ActiveForagingTaskTests(unittest.TestCase):
             widths[2:] = [0.4] * 4
         reward_durations = [0.2 + 2 * width + (width if gap is None else gap) for width in widths]
         placement_options = placement_options or {}
+        isi = placement_options.get("isi", .1)
+        isi_rng = random.Random("isi:4")
+        intervals = [isi_rng.choice(isi) if isinstance(isi, list) else isi for _ in widths]
+        dot_interval = placement_options.get("dot_interval", "isi")
+        dot_rng = random.Random("dot-interval:4")
+        dot_intervals = intervals if dot_interval == "isi" else [
+            dot_rng.choice(dot_interval) if isinstance(dot_interval, list) else dot_interval for _ in widths
+        ]
         if change_fixation:
             placement_options.setdefault("stim_range_radius", 200)
         delay = placement_options.get("choice_delay") or 0.0
@@ -414,7 +498,7 @@ class ActiveForagingTaskTests(unittest.TestCase):
         task.ExperimenterPreview = Mock(return_value=preview)
         utils.setup_task_window.return_value = (
             Mock(size=(800, 600)), ScreenGeometry(0, 0, 0, 800, 600, rotation=output_rotation),
-            ScreenGeometry(1, 800, 0, 800, 600) if with_preview else None,
+            ScreenGeometry(1, 800, 0, 800, 600) if with_preview or stop == "outcome" else None,
         )
         utils.make_fixation_cross.return_value = None
         utils.resolve_frame_rate.return_value = 60.0, 1 / 60.0
@@ -442,6 +526,9 @@ class ActiveForagingTaskTests(unittest.TestCase):
                 utils.configure_sync_bar.return_value.set_intertrial_idle.assert_called_with(False)
             position_trials.append(kwargs["positions"])
             self.assertEqual(kwargs["choice_delay"], delays[kwargs["trial_num"] - 1])
+            self.assertEqual(kwargs["isi"], intervals[kwargs["trial_num"] - 1])
+            self.assertEqual(kwargs["dot_interval"],
+                             None if dot_interval == "isi" else dot_intervals[kwargs["trial_num"] - 1])
             self.assertIsNone(kwargs["fix"])
             self.assertIs(kwargs["require_saccade_to_all_options"],
                           placement_options.get("require_saccade_to_all_options", True))
@@ -500,6 +587,11 @@ class ActiveForagingTaskTests(unittest.TestCase):
             gray_times.append(clock.ns)
             kwargs["trial_meta"].update(gray_flip_perf_ns=clock.ns,
                                         gray_flip_requested_perf_ns=clock.ns - 100)
+            if kwargs["trial_num"] == 6:
+                if stop == "trial":
+                    return True, None
+                if stop == "outcome":
+                    preview.poll.return_value = True
             if saccade_timeout and kwargs["trial_num"] == 5:
                 kwargs["trial_meta"]["saccade_timeout"] = True
             if hold_failure and kwargs["trial_num"] == 5:
@@ -521,7 +613,7 @@ class ActiveForagingTaskTests(unittest.TestCase):
         ):
             result = task.run_task(
                 colors_tsv="colors.tsv", shapes_tsv="shapes.tsv", n_trials=sum(c is not None for c in choices), num_afc=4,
-                duration=0.1 if sequential or memory else 0, choice_time=1, isi=0.1, iti=0.2,
+                duration=0.1 if sequential or memory else 0, choice_time=1, iti=0.2,
                 init_dot_color=None, dot_size=10, dot_color=(128, 128, 128),
                 output_dir=str(root / "logs"), subject="Test", image_size=image_size, seed=4,
                 freq_space_tsv={"Test": str(frequency)}, reward_space_tsv={"Test": str(rewards)},
@@ -537,8 +629,20 @@ class ActiveForagingTaskTests(unittest.TestCase):
                     if change_fixation else None
                 ),
                 sync_override=sync_override,
-                **placement_options,
+                **{"isi": isi, **placement_options},
             )
+        if stop is not None:
+            self.assertEqual(result, "aborted" if stop == "trial" else "experimenter_exit")
+            behavior_path = next((root / "logs").rglob("behavior_log.tsv"))
+            with behavior_path.open() as handle:
+                behavior = list(csv.DictReader(handle, delimiter="\t"))
+            self.assertEqual(len(behavior), len(choices))
+            self.assertEqual([float(row["isi_s"]) for row in behavior], intervals)
+            self.assertEqual([float(row["dot_interval_s"]) for row in behavior], dot_intervals)
+            self.assertEqual(behavior[4]["trial_status"], "initiation_cue_released")
+            self.assertEqual(behavior[-1]["trial_status"], "aborted" if stop == "trial" else "choice")
+            self.assertEqual(behavior[-1]["outcome_status"], "" if stop == "trial" else "interrupted")
+            return
         task.PumpPulseControl.assert_called_once_with(
             0.25, fixation_window_radius=150 if change_fixation else None,
         )
@@ -609,6 +713,8 @@ class ActiveForagingTaskTests(unittest.TestCase):
         block_settings = block_settings[0]
         self.assertEqual(block_settings["presentation"]["fixation_size"], 0)
         self.assertEqual(block_settings["presentation"]["choice_delay_s"], delay)
+        self.assertEqual(block_settings["presentation"]["isi_s"], isi)
+        self.assertEqual(block_settings["presentation"]["dot_interval_s"], dot_interval)
         self.assertEqual(block_settings["gate"]["wait_for_saccade_on_dot"], change_fixation)
         self.assertEqual(block_settings["gate"]["initial_fixation_window_radius_px"],
                          150 if change_fixation else None)
@@ -654,6 +760,15 @@ class ActiveForagingTaskTests(unittest.TestCase):
                 self.assertAlmostEqual(float(row[f"option_{index}_y"]), y, places=8)
         self.assertEqual([float(row["pump_pulse_time"]) for row in behavior], widths)
         self.assertEqual([float(row["choice_delay_s"]) for row in behavior], delays)
+        self.assertEqual([float(row["isi_s"]) for row in behavior], intervals)
+        self.assertEqual([int(row["isi_frames"]) for row in behavior], [round(value * 60) for value in intervals])
+        self.assertEqual([float(row["scheduled_isi_s"]) for row in behavior],
+                         [round(value * 60) / 60 for value in intervals])
+        self.assertEqual([float(row["dot_interval_s"]) for row in behavior], dot_intervals)
+        self.assertEqual([int(row["dot_interval_frames"]) for row in behavior],
+                         [round(value * 60) for value in dot_intervals])
+        self.assertEqual([float(row["scheduled_dot_interval_s"]) for row in behavior],
+                         [round(value * 60) / 60 for value in dot_intervals])
         self.assertEqual([row["fixation_window_radius"] for row in behavior],
                          ["150.0"] * 2 + ["225.0"] * 4 if change_fixation else [""] * 6)
         self.assertEqual([row["initiation_cue_release_task_time_ns"] for row in behavior],

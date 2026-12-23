@@ -57,6 +57,7 @@ from bin.tk_dialogs import bind_dialog_keys, choose_dialog
 from interface.experiment_manager import (
     ExperimentManager,
     PreparedBlock,
+    incomplete_sync_packet,
     task_run_sequence,
 )
 from interface.experiment_quiet_mode import create_experiment_quiet_mode
@@ -1716,23 +1717,25 @@ class TouchInterfaceApp:
         if self.experiment is None:
             raise RuntimeError("Select a subject before launching a task")
         cmd = [self.python_cmd, str(block.launch_path), "--config", str(block.config_path)]
-        self.status_var.set(f"Running block {block.block_num}: {block.block_name}")
         ready_path = block.output_dir / ".task_window_ready"
         release_path = block.output_dir / ".task_window_released"
-        ready_path.unlink(missing_ok=True)
-        release_path.unlink(missing_ok=True)
-        env = self.experiment.subprocess_environment(block)
-        env["PYTHONUNBUFFERED"] = "1"
-        env["PYTHONFAULTHANDLER"] = "1"
         process_log_path = block.output_dir / TASK_PROCESS_LOG_FILENAME
         from bin.block_sync import VIDEO_PATH_ENV
-        env.pop(VIDEO_PATH_ENV, None)
-        if self.idle_guard is not None:
-            env[TASK_WINDOW_READY_ENV] = str(ready_path)
-            env[TASK_WINDOW_RELEASE_ENV] = str(release_path)
         process: Optional[subprocess.Popen] = None
         recording = None
+        returncode = None
+        task_status = "failed"
         try:
+            self.status_var.set(f"Running block {block.block_num}: {block.block_name}")
+            ready_path.unlink(missing_ok=True)
+            release_path.unlink(missing_ok=True)
+            env = self.experiment.subprocess_environment(block)
+            env["PYTHONUNBUFFERED"] = "1"
+            env["PYTHONFAULTHANDLER"] = "1"
+            env.pop(VIDEO_PATH_ENV, None)
+            if self.idle_guard is not None:
+                env[TASK_WINDOW_READY_ENV] = str(ready_path)
+                env[TASK_WINDOW_RELEASE_ENV] = str(release_path)
             sync_enabled = SyncBarConfig.from_mapping(
                 json.loads(block.config_path.read_text()).get("sync_bar")
             ).enabled
@@ -1786,14 +1789,19 @@ class TouchInterfaceApp:
                 )
             except BaseException:
                 stop_task_process(process)
+                returncode = process.returncode
                 raise
             _print_failed_task_output(process_log_path, returncode)
-            protocol_path = block.output_dir / "sync_protocol.json"
-            if protocol_path.exists() and not json.loads(protocol_path.read_text()).get("end_complete"):
+            incomplete = incomplete_sync_packet(block.output_dir)
+            if incomplete:
                 raise RuntimeError(
-                    "Block sync footer did not complete; the block sequence was stopped "
+                    f"Block sync {incomplete} did not complete; the block sequence was stopped "
                     f"(task exit {returncode}). See {process_log_path}"
                 )
+            if returncode == 0:
+                task_status = "completed"
+            elif returncode == USER_EXIT_CODE:
+                task_status = "stopped"
             return subprocess.CompletedProcess(cmd, returncode)
         finally:
             try:
@@ -1815,7 +1823,7 @@ class TouchInterfaceApp:
                         try:
                             release_path.unlink(missing_ok=True)
                         finally:
-                            self.experiment.finish_block(block)
+                            self.experiment.finish_block(block, task_status=task_status, task_exit_code=returncode)
 
     def _confirm_external_recording_start(self) -> bool:
         """Gate the first block on confirmation that external recording is running."""

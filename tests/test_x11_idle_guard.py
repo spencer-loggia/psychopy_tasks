@@ -366,7 +366,7 @@ class X11IdleGuardTests(unittest.TestCase):
             block.output_dir / ".task_window_released",
         )
         app.idle_guard.enter_idle.assert_called_once_with()
-        app.experiment.finish_block.assert_called_once_with(block)
+        app.experiment.finish_block.assert_called_once_with(block, task_status="completed", task_exit_code=0)
         self.assertFalse((block.output_dir / ".task_window_ready").exists())
 
     def test_interface_records_video_for_exact_block_lifetime(self):
@@ -430,7 +430,7 @@ class X11IdleGuardTests(unittest.TestCase):
             config_path=video_config.resolve(),
         )
         recording.stop.assert_called_once_with()
-        app.experiment.finish_block.assert_called_once_with(block)
+        app.experiment.finish_block.assert_called_once_with(block, task_status="completed", task_exit_code=0)
 
     def test_interface_continues_block_when_video_is_unavailable(self):
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -480,7 +480,7 @@ class X11IdleGuardTests(unittest.TestCase):
             "Video recording warning for block 1: camera unavailable",
             file=sys.stderr,
         )
-        app.experiment.finish_block.assert_called_once_with(block)
+        app.experiment.finish_block.assert_called_once_with(block, task_status="completed", task_exit_code=0)
 
     def test_desktop_exit_restores_touchscreen_before_destroying_interface(self):
         app = object.__new__(TouchInterfaceApp)

@@ -73,6 +73,7 @@
   "num_afc": 2,
   "choice_time": 2.0,
   "isi": 0.0,
+  "dot_interval": 0.0,
   "fixed_positions": true,
   "sequential": false,
   "is_memory": false,

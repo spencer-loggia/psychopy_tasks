@@ -33,6 +33,7 @@ from bin.task_lifecycle import USER_EXIT_CODE
 from bin.video_references import VideoReferenceSchedule, plan_references
 from bin.video_playback import (
     SharedVideoFrameBuffer,
+    VideoPlaybackFailure,
     VideoSourceSpec,
     center_crop_bounds,
     is_raspberry_pi,
@@ -156,9 +157,9 @@ def run_task(
     video_streams = {}
     source_rates = {}
     for video_path in dict.fromkeys(resolved_video_files):
-        stream = probe_video_stream(video_path, ffprobe_bin=ffprobe_bin)
+        stream = probe_video_stream(video_path, ffprobe_bin=ffprobe_bin, timeout_s=seek_timeout_seconds)
         if not stream:
-            raise RuntimeError(f"Could not probe video stream: {video_path}")
+            raise RuntimeError(f"Could not probe video stream within {seek_timeout_seconds:g}s: {video_path}")
         source_rates[video_path] = validate_video_source(
             video_path, stream, clip_duration_seconds=clip_duration_seconds,
             frame_rate=required_frame_rate, require_pi5_compatible=bool(raspi),
@@ -590,6 +591,7 @@ def run_task(
                 }
             )
 
+    task_failed = False
     try:
         if raspi:
             pump_outputs = DAQC2DigitalOutputs(
@@ -881,6 +883,9 @@ def run_task(
                 return "pump_failure"
             if experimenter_preview is not None and experimenter_preview.poll():
                 return "experimenter_exit"
+            tracker = getattr(session_logs, "eye_tracking", None)
+            if tracker is not None:
+                tracker.check_recording_error()
             return False
 
         def apply_reward_settings(values, timestamp_ns):
@@ -994,6 +999,9 @@ def run_task(
                         stimulus_rotation_degrees=main_rotation_deg,
                         native_target_size=native_main_size,
                     )
+                except VideoPlaybackFailure as exc:
+                    playback_info = exc.playback_info
+                    raise
                 finally:
                     # Keep future children off the reserved presentation core.
                     _stage_main_for_decoder()
@@ -1009,17 +1017,19 @@ def run_task(
                                 selected_clip=selected_clip, message_logger=msg_logger,
                             )
             except Exception as exc:
-                failure_reason = f"playback_error:{type(exc).__name__}"
+                failure_reason = exc.reason if isinstance(exc, VideoPlaybackFailure) else f"playback_error:{type(exc).__name__}"
                 msg_logger.log(
                     "ERROR",
                     f"video_trial_failed trial_num={played_videos + 1} "
                     f"file={chosen_video.name} reason={failure_reason} "
                     f"error={exc}",
                 )
+                _write_video_frame_timing_rows(trial_num=played_videos + 1, playback_info=playback_info)
                 _write_video_behavior_row(
                     trial_num=played_videos + 1,
                     chosen_video=chosen_video,
                     selected_clip=selected_clip,
+                    playback_info=playback_info,
                     failure_reason=failure_reason,
                 )
                 session_logs.flush()
@@ -1067,11 +1077,16 @@ def run_task(
             ),
         )
         return stop_reason
+    except BaseException:
+        task_failed = True
+        raise
     finally:
+        cleanup_error = None
         if pump_controller is not None:
             try:
                 pump_controller.stop()
             except Exception as exc:
+                cleanup_error = exc
                 msg_logger.log("ERROR", f"periodic_pump_cleanup_failed error={exc}")
             _drain_pump_edges()
         utils.finish_block_sync(win, suppress_errors=True)
@@ -1099,8 +1114,11 @@ def run_task(
             )
         try:
             session_logs.close()
-        except Exception:
-            pass
+        except Exception as exc:
+            if cleanup_error is None:
+                cleanup_error = exc
+        if cleanup_error is not None and not task_failed:
+            raise cleanup_error
 
 
 def main():

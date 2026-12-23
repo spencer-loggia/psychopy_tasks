@@ -10,6 +10,16 @@ from dataclasses import dataclass
 from typing import Callable, Optional
 
 
+_WRITE_LOCK = threading.Lock()
+
+
+def check_daqc2_reply(module) -> None:
+    # Pi-Plates DOUT calls return None even on missed acknowledgments.
+    # New drivers expose the result on CMD; some older ones keep it on the plate module.
+    if getattr(getattr(module, "CMD", module), "DataGood", None) is False:
+        raise OSError("DAQC2 did not acknowledge the command")
+
+
 @dataclass(frozen=True)
 class DOUTPulseEdge:
     """One requested and observed edge from a periodic DOUT pulse."""
@@ -52,8 +62,6 @@ class DAQC2DigitalOutputs:
         self.module_name = str(module_name)
         self.enabled = bool(enabled)
         self._module: Optional[object] = None
-        self._set_dout_bit: Optional[Callable[[int, int], object]] = None
-        self._clear_dout_bit: Optional[Callable[[int, int], object]] = None
 
     def open(self) -> None:
         if not self.enabled:
@@ -69,8 +77,6 @@ class DAQC2DigitalOutputs:
                 f"{self.module_name} does not expose required DAQC2 DOUT functions: {', '.join(missing)}"
             )
         self._module = module
-        self._set_dout_bit = module.setDOUTbit
-        self._clear_dout_bit = module.clrDOUTbit
 
     def write(self, bit: int, active: bool) -> None:
         """Set a DOUT bit logically on/off.
@@ -80,37 +86,32 @@ class DAQC2DigitalOutputs:
         terminal near 0 V. ``active=False`` calls ``clrDOUTbit`` and turns the
         transistor off, allowing the terminal to return high.
         """
-        bit = self.validate_bit(bit)
+        self._write_bit(self.validate_bit(bit), active)
+
+    def _write_bit(self, bit: int, active: bool) -> None:
         if not self.enabled:
             return
-        if self._module is None:
-            self.open()
-        if self._set_dout_bit is None or self._clear_dout_bit is None:
-            return
-        if active:
-            self._set_dout_bit(self.address, bit)
-        else:
-            self._clear_dout_bit(self.address, bit)
+        # The driver exposes the outcome of its last transaction globally.
+        # Hold the same lock through the write and its acknowledgment check.
+        with _WRITE_LOCK:
+            if self._module is None:
+                self.open()
+            module = self._module
+            write_bit = module.setDOUTbit if active else module.clrDOUTbit
+            result = write_bit(self.address, bit)
+            if isinstance(result, (int, float)) and result < 0:
+                raise OSError(f"DAQC2 DOUT{bit} command returned {result}")
+            check_daqc2_reply(module)
 
     def bind_bit(self, bit: int) -> tuple[Callable[[], None], Callable[[], None]]:
         """Return prevalidated on/off callables for a DOUT bit."""
         bit = self.validate_bit(bit)
 
         def set_bit() -> None:
-            if not self.enabled:
-                return
-            if self._set_dout_bit is None:
-                self.open()
-            if self._set_dout_bit is not None:
-                self._set_dout_bit(self.address, bit)
+            self._write_bit(bit, True)
 
         def clear_bit() -> None:
-            if not self.enabled:
-                return
-            if self._clear_dout_bit is None:
-                self.open()
-            if self._clear_dout_bit is not None:
-                self._clear_dout_bit(self.address, bit)
+            self._write_bit(bit, False)
 
         return set_bit, clear_bit
 
@@ -327,12 +328,14 @@ class PeriodicDOUTPulseController:
                 pulse_index += 1
                 requested_on_perf_s = next_on_perf_s
                 pulse_duration_s = timing.pulse_duration_s
+                # A timed-out acknowledgment can follow a command that reached
+                # the board, so always clear after any attempted on write.
+                output_active = True
                 self._record_edge(
                     active=True,
                     pulse_index=pulse_index,
                     pulse_duration_s=pulse_duration_s,
                 )
-                output_active = True
                 if self._reward_policy is not None:
                     requested_on_perf_s = self._clock()
                     self._reward_policy.reward_delivered(now_s=requested_on_perf_s)

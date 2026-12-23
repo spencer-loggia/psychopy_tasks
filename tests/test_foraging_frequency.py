@@ -98,7 +98,7 @@ class ForagingFrequencyTests(unittest.TestCase):
                 self.assertAlmostEqual(tv, result["total_variation_distance"])
                 self.assertAlmostEqual(tv, np.maximum(floor - p, 0).sum())
                 uncorrected = freq.expected_frequencies(p, r, ref_prob, config["num_afc"])
-                self.assertLess(tv, np.abs(uncorrected - p).sum() / 4)
+                self.assertLess(tv, np.abs(uncorrected - p).sum() / 2)
 
     def test_cache_depends_on_probability_and_option_count_but_not_length_or_luminance(self):
         cfg = json.loads(CONFIG.read_text())

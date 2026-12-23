@@ -201,7 +201,10 @@ instead of silently resetting the counter. Keep this file and its `.experiment_h
 
 Summaries are saved at experiment creation, block preparation, block exit, and experiment end, outside the
 task's trial loop. Runtime includes time between blocks. `completed_block_count` counts blocks with a recorded
-exit, including failed or aborted blocks; `block_count` includes prepared/attempted blocks. `ended` means a
+exit, including failed or aborted blocks; `block_count` includes prepared/attempted blocks. The experiment's
+`blocks.tsv` records `task_status` and `task_exit_code` for each launch. `completed` is a successful task exit,
+`stopped` is an orderly user exit, `failed` covers task and launcher failures, and `running` means the launcher
+did not record a finish. A startup failure before any child exits has a blank exit code. `ended` means a
 clean experiment end was recorded. `open` means no clean end was recorded and may represent a running,
 interrupted, or partially initialized experiment. After an abrupt shutdown, its end time remains blank and
 runtime is only the elapsed time through the last saved update, not an inferred shutdown time.
@@ -211,7 +214,8 @@ the cache. Their rows have status `imported`; missing summary fields remain blan
 provide only a lower bound on runtime. Experiments already removed locally before this log was introduced
 cannot be reconstructed from local files alone.
 
-`blocks.tsv` has the fields `block_name`, `block_num`, `block_id`, `experiment_id`, `subject`, `start_time`, `end_time`, and `out_dir`.
+`blocks.tsv` has the fields `block_name`, `block_num`, `block_id`, `experiment_id`, `subject`,
+`start_time`, `end_time`, `out_dir`, `task_status`, and `task_exit_code`.
 Every experiment and prepared block receives a new UUID. Each block directory saves both IDs in
 `block.json` and the generated `config.json`, before acquisition starts. The UUIDs identify runs across
 devices; the existing sequential numbers and directory names remain unchanged.
@@ -546,7 +550,7 @@ dialog and the separate nonmodal eye-tracker warnings. The acquisition-readiness
 described above blocks presentation until the operator chooses whether to continue.
 
 Run System Diagnostic uses the configured `environment.python` interpreter and does not create an experiment or
-block. It checks that PsychoPy can import, `lgpio` can open GPIO chip 0, and the Pi-Plates DAQC2 driver can read the
+block. It checks that PsychoPy can import, `lgpio` can open the header GPIO controller, and the Pi-Plates DAQC2 driver can read the
 board supply voltage on ADC channel 8. It creates the GL/window stack on worker cores, waits until the launcher has
 uncovered and released the main window, then pins the timing process to CPU 0. The diagnostic reads the resolved
 main output's starred active-mode refresh rate from `xrandr`, requests blocking vsync, confirms that the X11/GLX
@@ -1138,9 +1142,9 @@ Other tasks use the same session packaging and shared schemas but simpler task-s
   skipped rather than replayed. `pump_on` and `pump_off` log rows contain both
   requested and actual edge timestamps. Optional `daq.address`/`daq_address`
   and `daq.module_name`/`daq_module_name` select the board and driver.
-- `play_video` treats each clip as a trial. It logs
-  clip start/end and video sync on/off edges, but does not log every displayed
-  video frame.
+- `play_video` treats each clip as a trial. It logs clip start/end, shared sync
+  edges, and displayed frame timings. Failed clips retain timing for frames already
+  shown and the time of the clear flip when that flip succeeds.
 
 A minimal video-source portion of the configuration is:
 
@@ -1490,9 +1494,10 @@ presentation tasks. Explicit `eye_tracking.uart` and `eye_tracking.filter` setti
 is independent of `raspi`, which controls reward hardware. Saved UART settings include `simulate`; override
 it to `false` when switching a simulated calibration to hardware, and recalibrate on the rig.
 
-The checked-in configs enable eye video only in `csc2/af_ephys_20261218.json`
-and `video/play_video_config.json`. The five-minute variant, `video/play_video_5min_config.json`,
-disables both eye tracking and eye video.
+The checked-in configs enable eye video in `csc2/af_ephys_20261218.json`,
+`csc2/af_ephys_expanded_20261221.json`, `csc2/af_train_20261218.json`,
+`csc2/ephys_rsvp_fixation.json` and `video/play_video_config.json`. The five-minute
+variant, `video/play_video_5min_config.json`, disables both eye tracking and eye video.
 
 Tasks with an experimenter preview show a blue gaze marker in the subject-oriented scene, including video.
 Invalid, stale and offscreen gaze is hidden. The two sequence tasks currently have no experimenter preview,
@@ -1584,7 +1589,8 @@ Active Foraging Timing
 The main visual timing parameters in `active_foraging` are interpreted by the presentation mode, not as abstract global delays. Any finite duration is accepted; it does not need to be an exact refresh interval. Each visual phase is planned for the nearest achievable refresh transition using the measured synchronized display rate, while the exact configured request is retained in the event log. `requested_task_time_ns` and `task_time_ns` expose flip-submission and realized-flip timing. Minimum semantic rules remain: `choice_time` must be positive, and when `sequential=true` or `is_memory=true`, `duration` must be positive. `pump_delay_time` remains a wall-clock delay before reward delivery.
 
 - `duration`: stimulus display duration. When `sequential=true`, this is the on-screen time for each individual stimulus in the sequence. When `sequential=false` and `is_memory=true`, the full array remains visible for `duration`, then the task switches to dot-only choice for `choice_time`. When `sequential=false` and `is_memory=false`, `duration` must be exactly `0`; the full array appears on the first choice frame and remains visible for `choice_time` only.
-- `isi`: pre-stimulus cue interval, not a between-trial delay. In simultaneous non-memory mode it shows dots at all candidate locations before the full array appears. In sequential mode, for every task using the shared option-presentation backend (including `active_foraging`, `match2cue`, and `afc_trial_sequence`), it shows the dot cue for each item before that item is shown and, between consecutive stimuli, also holds the post-stimulus dot scene unchanged for the same duration.
+- `dot_interval`: minimum time from a pre-stimulus dot cue to the corresponding image reveal. In simultaneous modes it applies to the initial array of dots.
+- `isi`: time from an image's offset to the next dot cue during sequential Active Foraging. Match2Cue and AFC Trial Sequence continue to use their own `isi` settings.
 - `choice_time`: response-window extension after the stimulus display phase defined by the active mode. In simultaneous non-memory mode the response window starts on the first frame of the full array and lasts `choice_time`, with the full array remaining visible throughout. In memory modes, the response window begins only after the stimulus display phase has finished and lasts `choice_time`, with only the remembered dot locations visible.
 - `iti`: a separate inter-trial interval after the entire reward interval or timeout interval,
   immediately before the next initiation cue. Early pump completion does not start the ITI early,
@@ -1676,23 +1682,34 @@ the concealed stimulus is skipped and the trial continues to the next dot or cho
 A brief gaze arrival does not extend this optional window. Skipped options remain dots
 and can still be chosen after the first option has been revealed, including in non-memory
 mode. Skips are recorded as `option_skipped` messages, without an aborting `saccade_timeout`
-event. Every dot retains the minimum configured ISI; skipped stimuli add no stimulus-duration
+event. Every dot retains the configured minimum dot interval; skipped stimuli add no stimulus-duration
 or inter-stimulus hold. This option applies only when sequential fixation gating is enabled;
 it does not enable eye tracking or `wait_for_saccade_on_dot` by itself.
 In non-sequential mode, each option appears only while that option is fixated, returning
 to its dot when fixation is lost. With `is_memory=false`, `duration` must be `0.0` and
 the choice window opens at the initial `options_dot` flip. The subject has exactly
 `choice_time` to inspect and choose options; waiting for fixation never delays or extends
-that deadline. The minimum ISI still applies before a stimulus can be revealed.
+that deadline. The minimum dot interval still applies before a stimulus can be revealed.
 With `is_memory=true`, the stimulus timer starts with the first revealed option after
-the minimum ISI, followed by dot-only choice.
+the minimum dot interval, followed by dot-only choice.
+
+Active Foraging accepts `dot_interval` and `isi` as seconds or nonempty lists
+of seconds. The task draws one entry per list uniformly with replacement on each
+attempt. The draw for `dot_interval` applies to every dot on that attempt. Use
+`"dot_interval": "isi"` to share the ISI draw, as in the ephys config. Omitting
+`dot_interval` also shares the draw for existing configs. All dot values must be
+positive when gaze-gated reveals are enabled. The inter-offer gap can be zero.
+Behavior rows record the requested seconds, scheduled seconds, and frame counts
+for both phases in `dot_interval_s`, `scheduled_dot_interval_s`,
+`dot_interval_frames`, `isi_s`, `scheduled_isi_s`, and `isi_frames`. Use the actual
+flip timestamps for realized timing because a gaze wait can extend the dot interval.
 
 `choice_delay` adds a delay in seconds between the final stimulus offset and the
 choice period in sequential or memory modes. Use a single value or a nonempty
 list of finite, nonnegative values. The task samples a list entry uniformly with
 replacement on each attempt, independently of stimulus and placement draws.
-The ephys list `[0.15, 0.3, 0.45]` gives 400, 550 or 700 ms from second image
-onset to the choice cue at 60 Hz. The behavior row records the draw in
+For a 250 ms image at 60 Hz, delays of `0.2`, `0.3` and `0.4` give planned intervals
+of 450, 550 and 650 ms from second image onset to the choice cue. The behavior row records the draw in
 `choice_delay_s`. Measure realized delays from the flip timestamps.
 Omitted, `null` and `0` all mean no delay and no extra display flip.
 Positive delays use the nearest whole number of display frames.
@@ -2059,7 +2076,8 @@ All tasks in this repository must support loading a JSON configuration file as a
   The experimenter display shows both the attempt number and `Completed: completed / n`.
   Other tasks retain their existing trial semantics; `play_video` uses `num_clips` instead.
 - `duration` (number): stimulus presentation duration in seconds. For `active_foraging` and `match2cue`, this must be positive when `sequential=true` or `is_memory=true`; when both are false, it must be `0` or omitted.
-- `isi` (number): pre-stimulus / inter-stimulus interval in seconds; exact meaning is task-specific
+- `isi` (number; Active Foraging also accepts a list): inter-stimulus interval in Active Foraging and task-specific timing in other tasks
+- `dot_interval` (Active Foraging only): pre-stimulus dot cue duration in seconds, a list of possible durations, or `"isi"` to share the gap duration
 - `iti` (number): inter-trial interval in seconds for trial-based tasks
 - `bg` (array of 3 ints): background RGB values in 0-255
 - `seed` (int, optional): random seed
@@ -2143,14 +2161,14 @@ logs, or releasing the display/GPIO. The date is the **experiment's local start 
 its folder name, even across midnight. After the last data bit is held, a synchronized flip
 returns the bar and GPIO to phase 0. Experiment video remains running through this footer.
 The launcher keeps the block busy through footer completion and cleanup; loops and rapid
-selections cannot launch another block early. An incomplete footer stops the loop and blocks
+selections cannot launch another block early. An incomplete header or footer stops the loop and blocks
 further manual launches in that experiment; end the experiment before starting a new one.
 Forced termination/power loss can leave a packet incomplete and is not a valid end marker.
 
 Managed experiment and block numbers must fit 1–255; overflow is rejected rather than wrapped.
 Standalone tasks use experiment/block `0/0` and their local session start date. Years must fall
 within 2000–2127. `sync_protocol.json` records the marker definitions, encoded identity/date,
-and whether the footer completed. Event-log lifecycle codes 121–124 (`sync_start_begin`,
+and whether the header and footer completed. Event-log lifecycle codes 121–124 (`sync_start_begin`,
 `sync_start_end`, `sync_end_begin`, `sync_end_end`) distinguish first displayed bits and completed
 final holds. Ordinary visual/GPIO transition events continue throughout both packets, only on
 actual changes. `block_end` remains the final log row and occurs after the footer.
@@ -2180,8 +2198,9 @@ task or launcher. Missing or false `sync_override` keeps the standard randomized
   or falling edge.
 
 Task markers ride the existing display swaps without a sync-only swap or a framebuffer
-copy. The same swaps set GPIO when configured. Match `sync_task_transition` messages to
-`sync_bar_flip` rows using `transition_num` and `sync_transition_num`. The bar edge
+copy. The same swaps set GPIO when configured. Task frame-flip rows share the exact
+display timestamp, `sync_transition_num`, and `sync_phase` of the corresponding
+`sync_bar_flip`. The `sync_task_transition` message also records the transition number and the task label. The bar edge
 timestamps and phases retain their existing TSV fields. A visible bar change at image
 onset is also a visual event, so shield the patch from the participant if needed.
 
@@ -2205,8 +2224,9 @@ clock. When hardware is available, `sync_bar.sync_pin` toggles HIGH/LOW once in 
 callback for each bar inversion, producing one electrical edge per inversion.
 This applies to eye-tracker calibration as well as the other experiment tasks, independently
 of `raspi` (which controls reward hardware). On Raspberry Pi, an enabled bar with a configured
-pin requires successful GPIO initialization; setup errors stop the task instead of continuing
-without sync signals. GPIO write errors also stop the task. Other computers retain visual-only
+pin requires successful GPIO initialization. On Pi 5, the task opens the RP1 header controller
+by its label because its GPIO chip number can vary. GPIO setup and write errors stop the task.
+Other computers retain visual-only
 fallback when GPIO is unavailable, and an explicit `"sync_pin": null` opts out of GPIO on any host.
 
 Due inversions share ordinary video or trial frame flips. During static scenes the bar can
@@ -2361,6 +2381,11 @@ erased by looking back before the next presentation poll.
 
 RSVP tolerates tracker-marked blinks for `fixation_blink_tolerance_s` (default
 0.3 seconds; zero disables the allowance) after fixation has been acquired.
+A fresh pupil nondetection can precede the tracker's blink flag by one camera
+sample. While awaiting the next distinct sample, RSVP holds new stimuli and
+rewards. A confirming blink starts at the first missing sample. An unconfirmed
+loss breaks fixation at the first missing sample and is recorded as such if an
+exposure ends while confirmation is still pending.
 A stimulus already on screen finishes at its scheduled offset. Any tracker-marked
 blink overlapping the image makes that attempt incomplete (`outcome=blink`,
 `completed=0`). Its prepared texture returns to the end of the queue without
@@ -2418,8 +2443,16 @@ RSVP follows the active-foraging log split and naming conventions:
   pixels. `pump_pulse_time`, `fixation_window_radius` and
   `fixation_reward_interval` snapshot the settings used for that presentation;
   inactive settings are blank. `completed`, `completed_trials`, `outcome` and the shared
-  `main_display_*` timing summaries describe the attempt. There are no choice,
-  reaction-time, reward-level or duplicated onset/offset/duration columns.
+  `main_display_*` timing summaries describe the attempt. `exposure_duration_s`
+  and `exposure_timing_error_s` report the realized image duration and its signed
+  difference from the frame-quantized target, including aborted clears.
+  `fixation_offset_status` distinguishes a gaze sample through the offset from an
+  unresolved boundary, an overlapping blink, a fixation break, an unconfirmed
+  pupil loss, or disabled tracking. The sample timestamp is the host's tracker
+  estimate. If no loss or interruption was observed, completion and replay
+  counts keep their existing meaning when offset coverage is unresolved.
+  During a long bout, the task checkpoints buffered rows when enough grey time
+  remains and checks for eye recorder failures while waiting for write time.
 - Network streaming uses the same protocol as active foraging: block identity,
   subject, task/config names and clock metadata first, followed by exact
   `event_log` and `behavior_log` rows. Trial identity is transmitted in the

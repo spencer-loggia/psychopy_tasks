@@ -119,8 +119,14 @@ class ExperimentManagerTests(unittest.TestCase):
             kwargs = dict(task_name="demo", launch_value="task/demo.py", config_value="configs/demo.json")
             block = manager.prepare_block(**kwargs)
             protocol = block.output_dir / "sync_protocol.json"
+            protocol.write_text('{"start_complete": false, "end_complete": false}')
+            manager.finish_block(block, task_status="failed", task_exit_code=1)
+            with manager.blocks_path.open(newline="") as stream:
+                row = next(csv.DictReader(stream, delimiter="\t"))
+            self.assertEqual((row["task_status"], row["task_exit_code"]), ("failed", "1"))
+            with self.assertRaisesRegex(RuntimeError, "sync header did not complete"):
+                manager.prepare_block(**kwargs)
             protocol.write_text('{"end_complete": false}')
-            manager.finish_block(block)
             with self.assertRaisesRegex(RuntimeError, "date code did not complete"):
                 manager.prepare_block(**kwargs)
             self.assertEqual(len(manager.blocks), 1)

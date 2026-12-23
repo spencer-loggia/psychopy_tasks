@@ -15,6 +15,7 @@ BEHAVIOR_FIELDS = [
     "shape_0", "color_0", "lum_0", "shape_id_0", "color_id_0",
     "is_re_presentation", "re_presentation_index",
     *option_position_columns(0), "completed", "completed_trials", "outcome",
+    "exposure_duration_s", "exposure_timing_error_s", "fixation_offset_status",
     "main_display_transition_count", "main_display_transition_misses",
     "main_display_max_transition_error_s",
 ]
@@ -24,8 +25,8 @@ class RSVPSequence:
     """Run preloaded presentations while one sustained fixation remains valid.
 
     Callbacks never load stimuli or perform disk/hardware I/O during a bout.
-    A trial number belongs to each actual onset; completion requires the full
-    requested (refresh-quantized) duration without an interruption.
+    Each actual onset gets a trial number. A normally cleared exposure counts
+    as complete if no interruption or gaze loss disqualifies it.
     """
 
     def __init__(self, *, win, fps, duration, iti, n, draw, poll, logger,
@@ -104,17 +105,22 @@ class RSVPSequence:
         """
         gate = self.fixation_gate
         if gate is None or gate.last_sample_perf_s is None:
-            return self.poll()
+            return self.poll(), False
         deadline = offset + self.iti.scheduled_s - 2 * self.scheduler.frame_duration_s
         interrupted = False
+        covered = False
 
         def confirmed():
-            nonlocal interrupted
+            nonlocal interrupted, covered
+            # Check policy after reading the watermark. A worker can publish
+            # a break and a new sample between these two operations.
+            sample = gate.last_sample_perf_s
             interrupted = self.poll()
-            return interrupted or gate.last_sample_perf_s >= offset
+            covered = sample is not None and sample >= offset
+            return interrupted or covered
 
         wait_until(deadline, poll_callback=confirmed, poll_interval_s=AFC_INPUT_POLL_INTERVAL_S)
-        return interrupted
+        return interrupted, covered
 
     def present(self, item, *, target=None):
         """Return (completed, grey flip); log interrupted attempts as well."""
@@ -147,22 +153,30 @@ class RSVPSequence:
             "option_1_off", target=onset.actual_perf_s + self.duration.scheduled_s,
         )
         completed = offset is not None
-        if completed and self._poll_offset(offset.actual_perf_s):
-            # Buffered touches or camera samples may arrive during a blocking
-            # swap. Use their event time to decide whether the full stimulus
-            # completed before the interruption, rather than the poll time.
-            completed = item.get("interruption_perf_ns", offset.actual_perf_ns) > offset.actual_perf_ns
+        covered = False
+        if completed:
+            interrupted, covered = self._poll_offset(offset.actual_perf_s)
+            if interrupted:
+                # Use the time of an interruption observed after the swap.
+                completed = item.get("interruption_perf_ns", offset.actual_perf_ns) > offset.actual_perf_ns
         if offset is None:
             # Touch or gaze loss cancels the scheduled offset and blanks on
             # the very next achievable refresh, without waiting out duration.
             offset = self.flip("option_1_off")
+        fixation_offset_status = "not_tracked"
+        exposure_loss = None
+        if self.fixation_gate is not None:
+            exposure_loss = self.fixation_gate.exposure_loss(onset.actual_perf_s, offset.actual_perf_s)
+            fixation_offset_status = "sampled_through_offset" if covered else "unresolved"
+            if not completed and item.get("outcome") == "fixation_broken":
+                fixation_offset_status = "broken"
+            elif exposure_loss is not None:
+                fixation_offset_status = exposure_loss
         if completed:
             # Tolerate a blink for the fixation bout, never for a visual
             # exposure. Keep both scheduled flips and the full grey gap.
-            if self.fixation_gate is not None and self.fixation_gate.blink_overlaps(
-                onset.actual_perf_s, offset.actual_perf_s
-            ):
-                item["outcome"] = "blink"
+            if exposure_loss is not None:
+                item["outcome"] = exposure_loss
                 completed = False
             else:
                 self.completed_trials += 1
@@ -172,6 +186,7 @@ class RSVPSequence:
             )
         elif self.on_interrupted_clear is not None:
             self.on_interrupted_clear(offset)
+        exposure_s = (offset.actual_perf_ns - onset.actual_perf_ns) / 1e9
         shape, color, lum = item["metadata"]
         self.behavior.writerow({
             "trial_num": self.trial_num, "completed_trials": self.completed_trials,
@@ -180,6 +195,9 @@ class RSVPSequence:
             "shape_id_0": item["pair"][0], "color_id_0": item["pair"][1],
             **option_position_values([item["position"]]),
             "outcome": "completed" if completed else item.get("outcome", "interrupted"),
+            "exposure_duration_s": f"{exposure_s:.9f}",
+            "exposure_timing_error_s": f"{exposure_s - self.duration.scheduled_s:.9f}",
+            "fixation_offset_status": fixation_offset_status,
             "main_display_transition_count": self.scheduler.transition_count,
             "main_display_transition_misses": self.scheduler.missed_transition_count,
             "main_display_max_transition_error_s": self.scheduler.maximum_absolute_error_s,

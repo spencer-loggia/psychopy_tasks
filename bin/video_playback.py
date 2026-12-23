@@ -15,6 +15,7 @@ from typing import Any, Mapping, Optional, Sequence
 
 import numpy as np
 
+from .bounded_process import run_command_bounded
 from .frame_timing import plan_frame_duration
 
 
@@ -90,10 +91,11 @@ def resolve_video_files(video_files: Sequence[str] | Mapping[str, str]) -> list[
 def resolve_video_sources(
     video_files: Sequence[VideoSourceSpec] | Mapping[str, VideoSourceSpec],
 ) -> list[VideoSource]:
+    """Resolve configured paths without touching media on the network mount."""
     sources = []
     for key, value in _video_file_entries(video_files):
         source = parse_video_source(value, field=f"video_files[{key!r}]")
-        sources.append(VideoSource(_resolve_video_path(source.path), source.bounds_s))
+        sources.append(VideoSource(source.path.absolute(), source.bounds_s))
     return sources
 
 
@@ -201,28 +203,26 @@ def probe_video_stream(
 ) -> dict[str, Any]:
     """Return first-video-stream ffprobe metadata, or an empty mapping."""
     ffprobe_path = shutil.which(ffprobe_bin) or ffprobe_bin
+    command = [
+        ffprobe_path,
+        "-v",
+        "error",
+        "-select_streams",
+        "v:0",
+        "-show_entries",
+        (
+            "stream=codec_name,profile,level,width,height,pix_fmt,"
+            "r_frame_rate,avg_frame_rate,start_time,duration,field_order,"
+            "has_b_frames,nb_frames,color_range,color_space:format=duration"
+        ),
+        "-of",
+        "json",
+        str(video_path),
+    ]
     try:
-        result = subprocess.run(
-            [
-                ffprobe_path,
-                "-v",
-                "error",
-                "-select_streams",
-                "v:0",
-                "-show_entries",
-                (
-                    "stream=codec_name,profile,level,width,height,pix_fmt,"
-                    "r_frame_rate,avg_frame_rate,start_time,duration,field_order,"
-                    "has_b_frames,nb_frames,color_range,color_space:format=duration"
-                ),
-                "-of",
-                "json",
-                str(video_path),
-            ],
-            check=True,
-            capture_output=True,
-            text=True,
-            timeout=timeout_s,
+        result = (
+            subprocess.run(command, check=True, capture_output=True, text=True)
+            if timeout_s is None else run_command_bounded(command, check=True, timeout_s=timeout_s)
         )
         payload = json.loads(result.stdout)
     except Exception:
@@ -251,6 +251,15 @@ class VideoClipSelection:
     frame_count: int = 0
     frame_rate: float = 30.0
     requested_duration_s: float = 0.0
+
+
+class VideoPlaybackFailure(RuntimeError):
+    """A playback error with the presentation data collected up to failure."""
+
+    def __init__(self, error: Exception, playback_info: dict[str, Any]):
+        super().__init__(str(error))
+        self.playback_info = playback_info
+        self.reason = f"playback_error:{type(error).__name__}"
 
 
 @dataclass(frozen=True)

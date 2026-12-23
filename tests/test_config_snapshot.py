@@ -87,6 +87,10 @@ class ConfigSnapshotTests(unittest.TestCase):
         self.assertIn("init_dot_color", self.snapshot({"self_initiation": False, "init_dot_color": [1, 2, 3]}))
         self.assertNotIn("init_dot_color", self.snapshot({"self_initiation": False, "init_dot_color": [1, 2, 3]}, "match2cue"))
 
+    def test_active_foraging_keeps_dot_settings_when_the_gap_is_zero(self):
+        cfg = {"self_initiation": False, "isi": 0, "dot_interval": [0.1, 0.2], "init_dot_color": [1, 2, 3]}
+        self.assertIn("init_dot_color", self.snapshot(cfg, "active_foraging"))
+
     def test_zero_duration_omitted_only_in_simultaneous_nonmemory_mode(self):
         for task in ("active_foraging", "match2cue"):
             for sequential, memory in ((False, False), (False, True), (True, False), (True, True)):

@@ -200,7 +200,7 @@ class ActiveForagingFixationTests(unittest.TestCase):
                 require_hold=None, rotation=0, choice_delay=None, on_poll=None,
                 pre_options_cue_duration=0, pre_options_delay=0,
                 detect_pre_options_cue_touch=False, cue_size=20, initiation_hitbox_scale=1.5,
-                reference=None, sync_markers=None, sync_override=False):
+                reference=None, sync_markers=None, sync_override=False, dot_interval=None):
         clock = FakeClock()
         module, psychopy = load_presenter(clock)
         window = Display(clock)
@@ -289,7 +289,7 @@ class ActiveForagingFixationTests(unittest.TestCase):
                 duration=duration if sequential or memory else 0,
                 choice_time=choice_time, dot_size=10, dot_color=(50, 50, 50),
                 bg_rect=Stimulus(window, is_background=True), fix=None, logger=logger, trial_num=3,
-                isi=isi, bg_rgb_255=(128, 128, 128), fps=60,
+                isi=isi, dot_interval=dot_interval, bg_rgb_255=(128, 128, 128), fps=60,
                 sequential=sequential, is_memory=memory, trial_meta=metadata,
                 experimenter_preview=preview, external_abort_checker=abort,
                 scene_main_size=oriented_size(window.size, rotation), event_profile=event_profile,
@@ -542,6 +542,90 @@ class ActiveForagingFixationTests(unittest.TestCase):
                 self.assertIn("choice_delay_start", [e["event"] for e in events])
                 self.assertNotIn("option_touch", [e["event"] for e in events])
                 self.assertEqual(callback.call_count, 0 if expected_abort else 1)
+
+    def test_pending_touch_hold_never_extends_a_scheduled_offer(self):
+        for option, delay, recovers, isi in itertools.product((1, 2), (0, .2), (False, True), (0, .1)):
+            with self.subTest(option=option, delay=delay, recovers=recovers, isi=isi):
+                position = ((option - 1) * 200 - 100, 0)
+                missing_at = []
+
+                def setup(clock, window, mouse):
+                    def buttons(**kwargs):
+                        if not missing_at and (position,) in window.scenes:
+                            onset = window.flips[window.scenes.index((position,))]
+                            missing_at.append(onset + 120_000_000)
+                        down = bool(window.flips) and (
+                            not missing_at or clock.ns < missing_at[0]
+                            or (recovers and clock.ns >= missing_at[0] + 170_000_000)
+                        )
+                        return ((down, False, False), (0, 0, 0))
+
+                    mouse.getPressed.side_effect = buttons
+
+                tone = Mock()
+                result, events, meta, *_ = self.present(
+                    gated=False, hold_cue=True, setup_mouse=setup, duration=.25,
+                    choice_delay=delay, on_choice_start=tone, isi=isi, dot_interval=.1,
+                )
+                self.assertEqual(result, (False, None))
+                by_name = {event["event"]: event for event in events}
+                onset = by_name[f"option_{option}_on"]["timestamp_perf_ns"]
+                off = by_name[f"option_{option}_off"]["timestamp_perf_ns"]
+                self.assertEqual(off - onset, 250_000_000)
+                self.assertEqual(tone.call_count, int(recovers))
+                self.assertEqual("choice_start" in by_name, recovers)
+                self.assertEqual(meta.get("initiation_cue_released", False), not recovers)
+
+    def test_sequential_isi_is_used_for_both_dots_and_inter_offer_gap(self):
+        for isi, scheduled_ns in ((.103, 100_000_000), (.157, 150_000_000), (.211, 216_666_667)):
+            with self.subTest(isi=isi):
+                _, events, *_ = self.present(gated=False, isi=isi, duration=.25, choice_delay=.2)
+                phases = {event["event"]: event for event in events}
+                for onset, offset in (("option_1_dot", "option_1_on"), ("option_1_off", "option_2_dot"),
+                                      ("option_2_dot", "option_2_on")):
+                    self.assertAlmostEqual(
+                        phases[offset]["timestamp_perf_ns"] - phases[onset]["timestamp_perf_ns"], scheduled_ns, delta=1,
+                    )
+                self.assertEqual(phases["option_2_dot"]["requested_duration"], isi)
+                self.assertEqual(phases["inter_stimulus_interval"]["requested_duration"], isi)
+                self.assertAlmostEqual(phases["choice_start"]["timestamp_perf_ns"]
+                                       - phases["option_2_off"]["timestamp_perf_ns"], 200_000_000, delta=1)
+
+    def test_explicit_dot_interval_and_gap_quantize_independently(self):
+        _, events, *_ = self.present(gated=False, isi=.055, dot_interval=.211, duration=.25, choice_delay=.2)
+        phases = {event["event"]: event for event in events}
+        for dot, stimulus in (("option_1_dot", "option_1_on"), ("option_2_dot", "option_2_on")):
+            self.assertAlmostEqual(phases[stimulus]["timestamp_perf_ns"] - phases[dot]["timestamp_perf_ns"],
+                                   216_666_667, delta=1)
+            self.assertEqual(phases[dot]["requested_duration"], .211)
+        self.assertEqual(phases["option_2_dot"]["timestamp_perf_ns"] - phases["option_1_off"]["timestamp_perf_ns"],
+                         50_000_000)
+        self.assertEqual(phases["inter_stimulus_interval"]["requested_duration"], .055)
+        self.assertEqual(phases["choice_start"]["timestamp_perf_ns"] - phases["option_2_off"]["timestamp_perf_ns"],
+                         200_000_000)
+
+    def test_zero_gap_switches_directly_to_second_dot_with_fixation_gate(self):
+        _, events, *_ = self.present(accepted_after=.02, isi=0, dot_interval=.15, duration=.25, choice_delay=.2)
+        phases = {event["event"]: event for event in events}
+        self.assertNotIn("inter_stimulus_interval", phases)
+        self.assertEqual(phases["option_2_dot"]["timestamp_perf_ns"], phases["option_1_off"]["timestamp_perf_ns"])
+        self.assertEqual(phases["option_2_on"]["timestamp_perf_ns"] - phases["option_2_dot"]["timestamp_perf_ns"],
+                         150_000_000)
+
+    def test_linked_gaze_interval_keeps_legacy_one_frame_gap(self):
+        _, events, *_ = self.present(accepted_after=0, isi=.001, duration=.25, choice_delay=.2)
+        phases = {event["event"]: event for event in events}
+        self.assertAlmostEqual(phases["option_2_dot"]["timestamp_perf_ns"] - phases["option_1_off"]["timestamp_perf_ns"],
+                               16_666_667, delta=1)
+        self.assertAlmostEqual(phases["option_2_on"]["timestamp_perf_ns"] - phases["option_2_dot"]["timestamp_perf_ns"],
+                               16_666_667, delta=1)
+
+    def test_simultaneous_gaze_uses_dot_interval_for_earliest_reveal(self):
+        _, events, *_ = self.present(sequential=False, accepted_after=.01, isi=.3, dot_interval=.15)
+        phases = {event["event"]: event for event in events}
+        self.assertNotIn("inter_stimulus_interval", phases)
+        self.assertEqual(phases["option_1_on"]["timestamp_perf_ns"] - phases["options_dot"]["timestamp_perf_ns"],
+                         150_000_000)
 
     def test_delayed_choice_logs_offset_and_measures_reaction_time_from_choice_onset(self):
         with tempfile.TemporaryDirectory() as tmp:

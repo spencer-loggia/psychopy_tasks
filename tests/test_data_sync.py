@@ -240,7 +240,7 @@ class ExperimentDataSyncTests(unittest.TestCase):
         process.poll.return_value = None
         process.wait.side_effect = subprocess.TimeoutExpired("rsync", 0.01)
 
-        with patch("interface.data_sync._reap_process_in_background") as reap:
+        with patch("bin.bounded_process._reap_process_in_background") as reap:
             reaped = terminate_process(process, timeout_s=0.01)
 
         self.assertFalse(reaped)
@@ -260,8 +260,8 @@ class ExperimentDataSyncTests(unittest.TestCase):
         with patch(
             "interface.data_sync.subprocess.Popen",
             return_value=process,
-        ), patch("interface.data_sync.terminate_process") as terminate, patch(
-            "interface.data_sync._close_process_pipes"
+        ), patch("bin.bounded_process.terminate_process") as terminate, patch(
+            "bin.bounded_process._close_process_pipes"
         ) as close_pipes:
             with self.assertRaises(subprocess.TimeoutExpired):
                 run_command_bounded(["git", "pull"], timeout_s=0.01)

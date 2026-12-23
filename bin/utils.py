@@ -50,6 +50,7 @@ from .buffered_video import (
 )
 from .video_playback import (
     SharedVideoFrameBuffer,
+    VideoPlaybackFailure,
     VideoRefreshCadence,
     center_crop_bounds,
     make_rgb_video_stim,
@@ -332,7 +333,7 @@ def _summarize_video_frame_timing(
             next_boundary_perf_s = float(
                 rows[frame_index + 1]["actual_flip_perf_s"]
             )
-        elif complete:
+        elif clip_offset_perf_s is not None:
             next_boundary_perf_s = float(clip_offset_perf_s)
         else:
             next_boundary_perf_s = None
@@ -356,7 +357,8 @@ def _summarize_video_frame_timing(
             realized_histogram[realized_hold] = (
                 realized_histogram.get(realized_hold, 0) + 1
             )
-            if planned_hold is not None and realized_hold != planned_hold:
+            early_clear = not complete and frame_index == actual_frame_count - 1
+            if not early_clear and planned_hold is not None and realized_hold != planned_hold:
                 cadence_mismatch_count += 1
 
     offset_timing_error_s = None
@@ -629,6 +631,7 @@ def play_video_fill_screen(
     dropped_frames = 0
     aborted = False
     abort_reason = ""
+    playback_error = None
     next_frame_publish_perf = 0.0
     frames_presented = 0
     source_frame_holds_completed = 0
@@ -1064,6 +1067,9 @@ def play_video_fill_screen(
                         next_frame_publish_perf = (
                             flip_perf + frame_publish_interval_s
                         )
+    except Exception as exc:
+        playback_error = exc
+        _mark_aborted(f"playback_error:{type(exc).__name__}", level="ERROR")
     finally:
         clear_flip_perf_capture: Dict[str, int] = {}
         try:
@@ -1123,11 +1129,22 @@ def play_video_fill_screen(
                     f"timing_error_s={clip_offset_timing_error_s:.6f} "
                     "action=record_actual_offset",
                 )
+        except Exception as exc:
+            if playback_error is None:
+                playback_error = exc
+            _mark_aborted(f"playback_error:{type(playback_error).__name__}", level="ERROR")
+            _log_message(msg_logger, "ERROR", f"video_clear_failed trial_num={trial_num} error={exc}")
         finally:
             if frame_stream is not None:
                 # Drop the final NumPy export before closing its SharedMemory.
                 prepared_frame = None
-                frame_stream.close()
+                try:
+                    frame_stream.close()
+                except Exception as exc:
+                    if playback_error is None:
+                        playback_error = exc
+                    _mark_aborted(f"playback_error:{type(playback_error).__name__}", level="ERROR")
+                    _log_message(msg_logger, "ERROR", f"video_decoder_close_failed trial_num={trial_num} error={exc}")
 
             timing_validation = _summarize_video_frame_timing(
                 frame_timing_records,
@@ -1404,7 +1421,7 @@ def play_video_fill_screen(
         and frame_stream.layout.slot_count == 1
         else "three_chunk_ring"
     )
-    return {
+    playback_info = {
         "video_name": video_file.name,
         "video_path": video_file,
         "source_duration_s": source_duration_s,
@@ -1559,6 +1576,9 @@ def play_video_fill_screen(
             startup_average_preparation_fps
         ),
     }
+    if playback_error is not None:
+        raise VideoPlaybackFailure(playback_error, playback_info) from playback_error
+    return playback_info
 
 def resolve_frame_rate(
     win: visual.Window,
@@ -1906,6 +1926,7 @@ def present_trial_with_persistent_dots(
     choice_delay: Optional[float] = None,
     initiation_hitbox_scale: float = AFC_HOLD_HITBOX_SCALE,
     sync_override: bool = False,
+    dot_interval: Optional[float] = None,
 ):
     """Present stimuli one at a time, leave faint dots at their locations,
     show all dots for `choice_time`, then clear.
@@ -1922,9 +1943,10 @@ def present_trial_with_persistent_dots(
     When ``detect_pre_options_cue_touch`` is enabled, a fresh press on the
     pre-options cue is logged once. ``on_pre_options_cue_touch`` runs after the
     cue's configured frame duration and after it has been cleared from the main
-    display. A truthy callback return value aborts the trial. In sequential
-    mode, ``isi`` also controls an unchanged dot-scene hold between consecutive
-    stimuli. ``choice_delay`` holds the post-stimulus scene before opening
+    display. A truthy callback return value aborts the trial. ``dot_interval``
+    is the minimum time from a new dot to its stimulus. In sequential mode,
+    ``isi`` controls the hold between consecutive stimuli. When ``dot_interval``
+    is omitted, both use the legacy ``isi`` plan. ``choice_delay`` holds the post-stimulus scene before opening
     choice in sequential or memory modes; None means zero. The initiation hold
     remains enforced throughout the delay. ``on_choice_start`` runs once in the
     display flip callback that opens choice input, after capturing the display
@@ -1966,6 +1988,7 @@ def present_trial_with_persistent_dots(
     skipped_option_indices: set[int] = set()
     chosen_preview_index: Optional[int] = None
     first_option_flip_perf_ns: Optional[int] = None
+    cancelled_option_offset_s = None
     preview_reward_levels: Optional[list[int]] = None
     if reward_levels is not None:
         preview_reward_levels = [int(level) for level in reward_levels]
@@ -1995,7 +2018,11 @@ def present_trial_with_persistent_dots(
         minimum_frames=1 if pre_options_cue_image is not None else 0,
     )
     delay_plan = plan_frame_duration(pre_options_delay, fps)
-    isi_plan = plan_frame_duration(isi, fps, minimum_frames=1 if dot_fixation_gate is not None else 0)
+    minimum_dot_frames = int(dot_fixation_gate is not None)
+    isi_plan = plan_frame_duration(isi, fps, minimum_frames=minimum_dot_frames if dot_interval is None else 0)
+    dot_plan = isi_plan if dot_interval is None else plan_frame_duration(
+        dot_interval, fps, minimum_frames=minimum_dot_frames,
+    )
     choice_plan = plan_frame_duration(choice_time, fps, minimum_frames=1)
     choice_delay_plan = plan_frame_duration(0.0 if choice_delay is None else choice_delay, fps)
     if sequential or is_memory:
@@ -2236,7 +2263,7 @@ def present_trial_with_persistent_dots(
         nonlocal preview_option_phase, first_option_flip_perf_ns, fixation_offset_s
         visible_indices = set(visible_indices)
         if is_active_foraging:
-            if fixated_option in visible_option_indices and fixation_offset_s is None:
+            if fixated_option in (visible_option_indices - visible_indices) and fixation_offset_s is None:
                 # Keep checking delayed camera reports in the existing gap,
                 # but never require gaze to stay on the dot after image off.
                 fixation_offset_s = timing.actual_perf_s
@@ -2303,6 +2330,12 @@ def present_trial_with_persistent_dots(
             f"initiation_cue_released trial_num={trial_num} reason=contact_lost",
         )
 
+    def _record_transition_timing() -> None:
+        if trial_meta is not None:
+            trial_meta["main_display_transition_count"] = transition_scheduler.transition_count
+            trial_meta["main_display_transition_misses"] = transition_scheduler.missed_transition_count
+            trial_meta["main_display_max_transition_error_s"] = transition_scheduler.maximum_absolute_error_s
+
     def _finish_incomplete_trial() -> Tuple[bool, None]:
         nonlocal held_initiation_cue_visible, preview_option_phase
         held_initiation_cue_visible = False
@@ -2312,6 +2345,10 @@ def present_trial_with_persistent_dots(
         if fix is not None:
             fix.draw()
         gray_timing = flip_with_timestamps(win, sync_event=_sync_event("trial_clear"))
+        if cancelled_option_offset_s is not None:
+            _log_message(msg_logger, "INFO", f"option_offset_interrupted trial_num={trial_num} "
+                         f"options={sorted(visible_option_indices)} target_perf_s={cancelled_option_offset_s:.9f} "
+                         f"clear_perf_s={gray_timing.actual_perf_s:.9f}")
         _record_option_scene(gray_timing, [], option_phase=False)
         dots.clear()
         dot_records.clear()
@@ -2326,15 +2363,7 @@ def present_trial_with_persistent_dots(
                 trial_meta["gray_flip_requested_perf_s"] = float(
                     gray_timing.requested_perf_s
                 )
-            trial_meta["main_display_transition_count"] = (
-                transition_scheduler.transition_count
-            )
-            trial_meta["main_display_transition_misses"] = (
-                transition_scheduler.missed_transition_count
-            )
-            trial_meta["main_display_max_transition_error_s"] = (
-                transition_scheduler.maximum_absolute_error_s
-            )
+        _record_transition_timing()
         return False, None
 
     def _sequential_fixation_lost() -> bool:
@@ -2354,7 +2383,7 @@ def present_trial_with_persistent_dots(
         fixation_break_s = lost_s
         return True
 
-    def _poll_pre_choice_input(reason: str, *, on_touch=None) -> bool:
+    def _poll_pre_choice_input(reason: str, *, on_touch=None, require_contact=True) -> bool:
         # Preserve holds across registration gaps, but use a much shorter
         # evidence window to reveal stimuli or open choice. Longer gaps wait
         # for renewed contact and expire without reviving an abandoned hold.
@@ -2378,7 +2407,7 @@ def present_trial_with_persistent_dots(
                 return True
             if fixated_option is not None and _sequential_fixation_lost():
                 return True
-            if not enforce_initiation_hold or initiation_can_progress:
+            if not require_contact or not enforce_initiation_hold or initiation_can_progress:
                 return False
             service_sync_bar(win)
             _core.wait(AFC_INPUT_POLL_INTERVAL_S)
@@ -2400,8 +2429,10 @@ def present_trial_with_persistent_dots(
             return _finish_incomplete_trial()
         if saccade_timed_out or initiation_cue_released:
             return _finish_incomplete_trial()
-        if is_active_foraging and sync_override and visible_option_indices:
+        if is_active_foraging and visible_option_indices:
             _finish_incomplete_trial()
+        else:
+            _record_transition_timing()
         return True, None
 
     if onset_cue is not None:
@@ -2747,6 +2778,7 @@ def present_trial_with_persistent_dots(
             f"timing_quantization trial_num={trial_num} "
             f"stim_duration={duration:.6f}s-> {stim_frames}fr({stim_s:.6f}s) "
             f"isi={isi:.6f}s-> {isi_frames}fr({isi_s:.6f}s) "
+            f"dot_interval={dot_plan.requested_s:.6f}s-> {dot_plan.frame_count}fr({dot_plan.scheduled_s:.6f}s) "
             f"choice_time={choice_time:.6f}s-> {choice_plan.frame_count}fr({choice_s:.6f}s) "
             f"choice_delay={choice_delay_plan.requested_s:.6f}s-> {choice_delay_plan.frame_count}fr({choice_delay_plan.scheduled_s:.6f}s) "
             f"pre_options_cue={float(pre_options_cue_duration):.6f}s-> {cue_frames}fr({cue_s:.6f}s) "
@@ -2895,6 +2927,18 @@ def present_trial_with_persistent_dots(
         if white_fixation_until_choice:
             _set_fixation_color((0, 0, 0))
 
+    def _draw_choice_scene(choice_indices=()) -> None:
+        _prepare_choice_display()
+        bg_rect.draw()
+        for dot in dots:
+            dot.draw()
+        if not is_memory:
+            choice_stims = stims_for_choice if sequential else stims
+            for index in choice_indices:
+                choice_stims[index - 1].draw()
+        if fix is not None:
+            fix.draw()
+
     def _signal_fixated_choice() -> None:
         # With zero delay the response-opening swap also ends the final
         # stimulus. Do not cue a response if fixation broke during this swap.
@@ -3026,21 +3070,62 @@ def present_trial_with_persistent_dots(
         *,
         sync_event: str,
         before_flip_callback: Optional[Callable[[], None]] = None,
+        end_exposure_only: bool = False,
+        redraw_after_hold: Optional[Callable[[], None]] = None,
     ):
+        nonlocal cancelled_option_offset_s, held_initiation_cue_visible
         if target_perf_s is None:
             if _abort_from_input(abort_reason):
                 return None
             if before_flip_callback is not None:
                 before_flip_callback()
             return flip_with_timestamps(win, sync_event=_sync_event(sync_event))
-        return transition_scheduler.flip_at(
+        check_pending_hold = (
+            is_active_foraging and visible_option_indices and enforce_initiation_hold and redraw_after_hold is not None
+        )
+        if check_pending_hold:
+            if not wait_until_flip_submission(
+                    target_perf_s, frame_dur, poll_interval_s=poll_interval_s,
+                    poll_callback=lambda: _poll_pre_choice_input(abort_reason, require_contact=False)):
+                cancelled_option_offset_s = target_perf_s
+                return None
+            if not initiation_can_progress:
+                # A combined offset/reveal (including zero choice delay)
+                # must clear the current image while contact is uncertain.
+                bg_rect.draw()
+                for dot in dots:
+                    dot.draw()
+                held_initiation_cue_visible = True
+                if white_fixation_until_choice:
+                    _set_fixation_color((255, 255, 255))
+                _draw_pre_choice_overlay()
+                offset_event = f"option_{next(iter(visible_option_indices))}_off" if sequential else "options_off"
+                timing = flip_with_timestamps(win, sync_event=_sync_event(offset_event))
+                transition_scheduler.record(target_perf_s, timing.actual_perf_s)
+                _record_option_scene(timing, [])
+                _show_preview([])
+                if _abort_from_input(abort_reason):
+                    return None
+                redraw_after_hold()
+            if before_flip_callback is not None:
+                before_flip_callback()
+            timing = flip_with_timestamps(win, sync_event=_sync_event(sync_event))
+            if visible_option_indices:
+                transition_scheduler.record(target_perf_s, timing.actual_perf_s)
+            return timing
+        timing = transition_scheduler.flip_at(
             win,
             target_perf_s,
-            poll_callback=lambda: _abort_from_input(abort_reason),
+            poll_callback=lambda: _poll_pre_choice_input(
+                abort_reason, require_contact=not (is_active_foraging and end_exposure_only),
+            ),
             poll_interval_s=poll_interval_s,
             before_flip_callback=before_flip_callback,
             sync_event=_sync_event(sync_event),
         )
+        if timing is None and is_active_foraging and visible_option_indices:
+            cancelled_option_offset_s = target_perf_s
+        return timing
 
     def _start_dot_fixation(timing, targets):
         nonlocal fixated_option, fixation_offset_s
@@ -3063,6 +3148,7 @@ def present_trial_with_persistent_dots(
         _draw_pre_choice_overlay()
         timing = _flip_prepared_scene(
             offset_target, "experimenter_exit_during_choice_delay", sync_event="choice_delay_start",
+            end_exposure_only=True,
         )
         if timing is not None:
             _record_option_scene(timing, [])
@@ -3136,7 +3222,7 @@ def present_trial_with_persistent_dots(
 
     def _run_gaze_contingent_options(dot_timing):
         """Reveal only the fixated option, swapping only when visibility changes."""
-        minimum_onset = transition_scheduler.target_after(dot_timing.actual_perf_s, isi_plan)
+        minimum_onset = transition_scheduler.target_after(dot_timing.actual_perf_s, dot_plan)
         minimum_submission = flip_submission_time(minimum_onset, frame_dur)
         timeout_deadline = dot_timing.actual_perf_s + saccade_timeout_s
         accepted_previous = None
@@ -3145,7 +3231,8 @@ def present_trial_with_persistent_dots(
         stimulus_deadline = None
         try:
             while True:
-                if _abort_from_input("experimenter_exit_during_dot_fixation"):
+                ongoing_exposure = is_active_foraging and is_memory and stimulus_started and not choice_started
+                if _poll_pre_choice_input("experimenter_exit_during_dot_fixation", require_contact=not ongoing_exposure):
                     return False
                 now = time.perf_counter()
                 if click_registered:
@@ -3189,16 +3276,12 @@ def present_trial_with_persistent_dots(
                         choice_target = transition_scheduler.target_after(
                             delay_timing.actual_perf_s, choice_delay_plan,
                         )
-                    _prepare_choice_display()
-                    bg_rect.draw()
-                    for dot in dots:
-                        dot.draw()
-                    if fix is not None:
-                        fix.draw()
+                    _draw_choice_scene()
                     timing = _flip_prepared_scene(
                         choice_target, "experimenter_exit_during_choice_start",
                         sync_event=_frame_event_name("choice_start"),
                         before_flip_callback=_open_choice_input,
+                        redraw_after_hold=_draw_choice_scene,
                     )
                     if timing is None:
                         return False
@@ -3217,6 +3300,8 @@ def present_trial_with_persistent_dots(
                     # Reserve the ending refresh for choice onset or gray.
                     # A late reveal/hide must not take that refresh and force
                     # the scheduled transition one frame later.
+                    desired_index = visible_index
+                if ongoing_exposure and enforce_initiation_hold and not initiation_can_progress:
                     desired_index = visible_index
                 if desired_index != visible_index:
                     first_reveal = not stimulus_started and desired_index is not None
@@ -3300,7 +3385,7 @@ def present_trial_with_persistent_dots(
 
         for idx, pos, pil_img, stim, reward_level in presentation_items:
             cue_dot = None
-            if isi_frames > 0:
+            if dot_plan.frame_count > 0:
                 cue_color = init_dot_color if init_dot_color is not None else dot_color
                 cue_dot = _make_dot(pos, cue_color)
                 dots.append(cue_dot)
@@ -3311,13 +3396,14 @@ def present_trial_with_persistent_dots(
                 _draw_pre_choice_overlay()
                 dot_timing = _flip_prepared_scene(
                     next_visual_target_perf_s,
-                    "experimenter_exit_during_isi",
+                    "experimenter_exit_during_dot_interval",
                     sync_event=_frame_event_name("dot", idx),
+                    end_exposure_only=bool(visible_option_indices),
                 )
                 if dot_timing is None:
                     return _interrupted_result()
-                _start_dot_fixation(dot_timing, [pos])
                 _record_option_scene(dot_timing, [])
+                _start_dot_fixation(dot_timing, [pos])
                 dot_perf = dot_timing.actual_perf_s
                 _set_initiation_time(perf_ns=dot_timing.actual_perf_ns)
                 logger.log_frame_flip(
@@ -3325,12 +3411,12 @@ def present_trial_with_persistent_dots(
                     event=_frame_event_name("dot", idx),
                     timestamp_perf_ns=dot_timing.actual_perf_ns,
                     requested_timestamp_perf_ns=dot_timing.requested_perf_ns,
-                    requested_duration=isi_plan.requested_s,
+                    requested_duration=dot_plan.requested_s,
                 )
                 _show_preview([])
                 next_visual_target_perf_s = transition_scheduler.target_after(
                     dot_perf,
-                    isi_plan,
+                    dot_plan,
                 )
                 if dot_fixation_gate is not None:
                     fixation_result = _wait_for_dot_fixation(dot_timing, idx)
@@ -3345,15 +3431,19 @@ def present_trial_with_persistent_dots(
             current_preview_image = [
                 _make_preview_image_entry(pil_img, stim, reward_level)
             ]
-            bg_rect.draw()
-            for d in dots:
-                d.draw()
-            stim.draw()
-            _draw_pre_choice_overlay()
+            def _draw_stimulus_scene():
+                bg_rect.draw()
+                for dot in dots:
+                    dot.draw()
+                stim.draw()
+                _draw_pre_choice_overlay()
+
+            _draw_stimulus_scene()
             stim_timing = _flip_prepared_scene(
                 next_visual_target_perf_s,
                 "experimenter_exit_during_stimulus",
                 sync_event=_frame_event_name("stim", idx),
+                redraw_after_hold=_draw_stimulus_scene,
             )
             if stim_timing is None:
                 return _interrupted_result()
@@ -3387,10 +3477,8 @@ def present_trial_with_persistent_dots(
                     cue_dot.fillColor = rgb255_to_psychopy(dot_color)
                     cue_dot.fillColorSpace = "rgb"
                     dot_records[-1]["color"] = tuple(dot_color)
-            # In sequential trials, `isi` governs both the dot cue and a
-            # distinct hold between stimuli. During that hold, the
-            # post-stimulus dot scene remains visible and unchanged. The hold
-            # is not shown after the final stimulus; choice_delay controls that gap.
+            # During the inter-offer gap, the post-stimulus dot scene stays
+            # unchanged. Choice delay controls the gap after the final offer.
             if idx < len(trial_options) and isi_frames > 0:
                 fixation_positions.clear()
                 bg_rect.draw()
@@ -3401,6 +3489,7 @@ def present_trial_with_persistent_dots(
                     next_visual_target_perf_s,
                     "experimenter_exit_during_inter_stimulus_interval",
                     sync_event=f"option_{idx}_off",
+                    end_exposure_only=True,
                 )
                 if break_timing is None:
                     return _interrupted_result()
@@ -3441,7 +3530,7 @@ def present_trial_with_persistent_dots(
 
         option_preview_items[:] = preview_images
         gaze_choice_at_dot_onset = dot_fixation_gate is not None and not is_memory
-        if isi_frames > 0:
+        if dot_plan.frame_count > 0:
             cue_color = init_dot_color if init_dot_color is not None else dot_color
             for pos in positions:
                 dot = _make_dot(pos, cue_color)
@@ -3456,7 +3545,7 @@ def present_trial_with_persistent_dots(
             _draw_pre_choice_overlay()
             dot_timing = _flip_prepared_scene(
                 next_visual_target_perf_s,
-                "experimenter_exit_during_isi",
+                "experimenter_exit_during_dot_interval",
                 sync_event=_frame_event_name("choice_start" if gaze_choice_at_dot_onset else "dot"),
                 before_flip_callback=_open_choice_input if gaze_choice_at_dot_onset else None,
             )
@@ -3471,14 +3560,14 @@ def present_trial_with_persistent_dots(
                 event=_frame_event_name("dot"),
                 timestamp_perf_ns=dot_timing.actual_perf_ns,
                 requested_timestamp_perf_ns=dot_timing.requested_perf_ns,
-                requested_duration=isi_plan.requested_s,
+                requested_duration=dot_plan.requested_s,
             )
             if gaze_choice_at_dot_onset:
                 _start_choice_window(dot_timing)
             _show_preview([])
             next_visual_target_perf_s = transition_scheduler.target_after(
                 dot_perf,
-                isi_plan,
+                dot_plan,
             )
 
         if dot_fixation_gate is not None:
@@ -3560,21 +3649,13 @@ def present_trial_with_persistent_dots(
                 )
             choice_indices = [index for index in range(1, len(trial_options) + 1)
                               if index not in skipped_option_indices]
-            _prepare_choice_display()
-            bg_rect.draw()
-            for d in dots:
-                d.draw()
-            if not is_memory:
-                choice_stims = stims_for_choice if sequential else stims
-                for index in choice_indices:
-                    choice_stims[index - 1].draw()
-            if fix is not None:
-                fix.draw()
+            _draw_choice_scene(choice_indices)
             choice_timing = _flip_prepared_scene(
                 next_visual_target_perf_s,
                 "experimenter_exit_during_choice_start",
                 sync_event=_frame_event_name("choice_start"),
                 before_flip_callback=_open_choice_input,
+                redraw_after_hold=lambda: _draw_choice_scene(choice_indices),
             )
             if choice_timing is None:
                 return _interrupted_result()
@@ -3583,6 +3664,11 @@ def present_trial_with_persistent_dots(
             )
             if fixated_option is not None:
                 if _sequential_fixation_lost():
+                    if is_active_foraging and msg_logger is not None:
+                        msg_logger.log(
+                            "INFO", f"choice_cue_only trial_num={trial_num} reason=fixation_broken",
+                            timestamp_perf_ns=choice_timing.actual_perf_ns,
+                        )
                     return _interrupted_result()
                 dot_fixation_gate.stop(blocking=False)
                 fixated_option = None
@@ -3633,16 +3719,7 @@ def present_trial_with_persistent_dots(
     preview_option_phase = False
     _show_preview([])
     _record_gray_flip(clear_timing)
-    if trial_meta is not None:
-        trial_meta["main_display_transition_count"] = (
-            transition_scheduler.transition_count
-        )
-        trial_meta["main_display_transition_misses"] = (
-            transition_scheduler.missed_transition_count
-        )
-        trial_meta["main_display_max_transition_error_s"] = (
-            transition_scheduler.maximum_absolute_error_s
-        )
+    _record_transition_timing()
     return False, chosen_info
 
 

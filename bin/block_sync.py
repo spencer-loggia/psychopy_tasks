@@ -82,6 +82,26 @@ def _configure_task_sync(win, config=None, *, session_logs=None, eye_tracker=Non
         return None
     started_at = session_logs.session_clock.started_at if session_logs is not None else dt.datetime.now()
     experiment, block, date = identity_from_environment(started_at)
+    protocol_path = session_logs.session_dir / "sync_protocol.json" if session_logs is not None else None
+    protocol = {"version": 1, "experiment_number": experiment, "block_number": block,
+                "experiment_date": date.isoformat(), "start_code": START_CODE,
+                "end_code": END_CODE, "bit_order": "MSB first", "start_complete": False,
+                "end_complete": False}
+    if kwargs.get("event_driven"):
+        protocol["transition_mode"] = "task_events"
+
+    def save_protocol():
+        if protocol_path is not None:
+            temporary = protocol_path.with_suffix(".tmp")
+            temporary.write_text(json.dumps(protocol, indent=2) + "\n")
+            temporary.replace(protocol_path)
+
+    def save_completed_packet(key):
+        if session_logs is not None:
+            session_logs.event_logger.flush()
+        protocol[key] = True
+        save_protocol()
+
     def before_start():
         confirmed = require_eye_acquisition(tracker, kwargs.get("msg_logger"), screen_config=screen_config)
         if os.environ.get(VIDEO_PATH_ENV):
@@ -93,23 +113,14 @@ def _configure_task_sync(win, config=None, *, session_logs=None, eye_tracker=Non
                 tracker, kwargs.get("msg_logger"), screen_config=screen_config, timeout_s=0,
             ):
                 wait_for_fresh_picture(os.environ[VIDEO_PATH_ENV])
+        # Preserve evidence of an incomplete header if a display or GPIO
+        # failure interrupts transmission before setup returns.
+        save_protocol()
 
     display = configure(win, config, experiment_number=experiment, block_number=block,
                         before_start=before_start, **kwargs)
     finished = False
     failure = None
-    protocol_path = session_logs.session_dir / "sync_protocol.json" if session_logs is not None else None
-    protocol = {"version": 1, "experiment_number": experiment, "block_number": block,
-                "experiment_date": date.isoformat(), "start_code": START_CODE,
-                "end_code": END_CODE, "bit_order": "MSB first", "end_complete": False}
-    if kwargs.get("event_driven"):
-        protocol["transition_mode"] = "task_events"
-
-    def save_protocol():
-        if protocol_path is not None:
-            temporary = protocol_path.with_suffix(".tmp")
-            temporary.write_text(json.dumps(protocol, indent=2) + "\n")
-            temporary.replace(protocol_path)
 
     def finalize():
         nonlocal finished, failure
@@ -121,8 +132,7 @@ def _configure_task_sync(win, config=None, *, session_logs=None, eye_tracker=Non
         atexit.unregister(finalize)
         try:
             display.finish_block_signal(date)
-            protocol["end_complete"] = True
-            save_protocol()
+            save_completed_packet("end_complete")
         except Exception as exc:
             failure = exc
             if kwargs.get("msg_logger") is not None:
@@ -133,6 +143,6 @@ def _configure_task_sync(win, config=None, *, session_logs=None, eye_tracker=Non
     if session_logs is not None:
         session_logs.finish_sync = finalize
     atexit.register(finalize)
-    save_protocol()
+    save_completed_packet("start_complete")
     return display
 

@@ -68,6 +68,8 @@ BLOCK_FIELDS = (
     "start_time",
     "end_time",
     "out_dir",
+    "task_status",
+    "task_exit_code",
 )
 
 
@@ -75,6 +77,16 @@ def _write_json_atomic(path: Path, payload: Mapping[str, Any]) -> None:
     temp_path = path.with_name(f".{path.name}.tmp")
     temp_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
     os.replace(temp_path, path)
+
+
+def incomplete_sync_packet(block_dir: Path) -> str | None:
+    try:
+        protocol = json.loads((block_dir / "sync_protocol.json").read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+    if protocol.get("start_complete") is False:
+        return "header"
+    return None if protocol.get("end_complete") else "footer"
 
 
 def _git_commit(working_dir: Path) -> Optional[str]:
@@ -380,10 +392,11 @@ class ExperimentManager:
         config_value: Optional[str],
     ) -> PreparedBlock:
         if self.blocks:
-            previous_protocol = self.experiment_dir / self.blocks[-1]["out_dir"] / "sync_protocol.json"
-            if previous_protocol.is_file() and not json.loads(previous_protocol.read_text()).get("end_complete"):
+            incomplete = incomplete_sync_packet(self.experiment_dir / self.blocks[-1]["out_dir"])
+            if incomplete:
+                packet_name = "sync header" if incomplete == "header" else "date code"
                 raise RuntimeError(
-                    "The previous block's date code did not complete. "
+                    f"The previous block's {packet_name} did not complete. "
                     "End this experiment before starting another block."
                 )
         launch_path = _resolve_path(launch_value, (self.working_dir, self.config_dir))
@@ -531,6 +544,8 @@ class ExperimentManager:
                 "start_time": self._block_datetime(),
                 "end_time": "",
                 "out_dir": str(relative_output),
+                "task_status": "running",
+                "task_exit_code": "",
             }
         )
         self._write_blocks()
@@ -561,10 +576,11 @@ class ExperimentManager:
             environment[EXPERIMENT_BLOCK_NUMBER_ENV] = str(block.block_num)
         return environment
 
-    def finish_block(self, block: PreparedBlock) -> None:
+    def finish_block(self, block: PreparedBlock, *, task_status: str = "unknown", task_exit_code: int | None = None) -> None:
         if not self.blocks or int(self.blocks[-1]["block_num"]) != block.block_num:
             raise ValueError(f"Block {block.block_num} is not the active block")
-        self.blocks[-1]["end_time"] = self._block_datetime()
+        row = self.blocks[-1]
+        row.update(end_time=self._block_datetime(), task_status=task_status, task_exit_code=task_exit_code)
         self._write_blocks()
         task = block.launch_path.stem
         references = _REFERENCE_TASKS.get(task)

@@ -91,11 +91,26 @@ DSI-1 connected 1280x800+1920+0
             gpiochip_close=lambda handle: calls.append(("close", handle)),
         )
 
-        with patch("task.system_diagnostic.importlib.import_module", return_value=fake_lgpio):
+        with (
+            patch("task.system_diagnostic.importlib.import_module", return_value=fake_lgpio),
+            patch("bin.sync_display.raspberry_pi_model", return_value="Raspberry Pi 4 Model B"),
+        ):
             result = probe_gpio()
 
         self.assertEqual(result["status"], "pass")
         self.assertEqual(calls, [("open", 0), ("close", 7)])
+
+    def test_gpio_probe_reports_detected_pi5_header_controller(self):
+        gpio = types.SimpleNamespace(gpiochip_close=Mock())
+        with (
+            patch("task.system_diagnostic.importlib.import_module", return_value=gpio),
+            patch("bin.sync_display.open_header_gpio_chip", return_value=(20, 15)) as open_chip,
+        ):
+            result = probe_gpio()
+        open_chip.assert_called_once_with(gpio)
+        gpio.gpiochip_close.assert_called_once_with(20)
+        self.assertEqual(result["status"], "pass")
+        self.assertIn("gpiochip15", result["detail"])
 
     def test_piplate_probe_reads_non_mutating_supply_channel(self):
         calls = []

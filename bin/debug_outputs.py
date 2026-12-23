@@ -12,7 +12,7 @@ import time
 from contextlib import contextmanager
 from dataclasses import dataclass
 
-from bin.daqc2_outputs import DAQC2DigitalOutputs
+from bin.daqc2_outputs import DAQC2DigitalOutputs, check_daqc2_reply
 
 
 PULSE_SECONDS = 5.0
@@ -88,17 +88,10 @@ class DAQC2Bus:
         finally:
             self.lock.release()
 
-    @staticmethod
-    def _check_reply(module):
-        # Pi-Plates writes return None even when the board fails to ACK. New
-        # drivers put this flag in CMD; older ones keep it on the plate module.
-        if getattr(getattr(module, "CMD", module), "DataGood", None) is False:
-            raise OSError("DAQC2 did not acknowledge the command")
-
     def call(self, name, *args):
         with self._access() as module:
             result = _checked(getattr(module, name)(*args))
-            self._check_reply(module)
+            check_daqc2_reply(module)
             return result
 
     def prepare(self, address):
@@ -106,7 +99,7 @@ class DAQC2Bus:
             get_address = getattr(module, "getADDR", None)
             if callable(get_address):
                 reply = get_address(address)
-                self._check_reply(module)
+                check_daqc2_reply(module)
                 if reply != address:
                     raise RuntimeError(f"No DAQC2 response at address {address}")
                 # VerifyADDR uses an import-time presence cache. Refresh only
@@ -138,9 +131,8 @@ class DAQC2Output:
             self.bus.prepare(self.target.device)
 
     def write(self, active):
-        with self.bus._access() as module:
+        with self.bus._access():
             self.outputs.write(self.target.pin, active)
-            self.bus._check_reply(module)
 
     def close(self):
         pass  # Never reset a whole board or disturb a different active bit.

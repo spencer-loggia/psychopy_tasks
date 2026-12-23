@@ -5,13 +5,13 @@
   "n_shapes": 36, 
   "n_lum_levels": 11,
   "shapes_tsv": "./task/resources/csc2/shape_definitions.tsv",
-  "colors_tsv": "./task/resources/csc2/amoledB_screen_color.tsv",
+  "colors_tsv": "./task/resources/csc2/mt2_062026_amoledB_colors.tsv",
   "block_context_symbol": "A",
 
   "freq_space_tsv": {
-    "Test": "./task/resources/csc2/freq_space_TY_uniform_mix_12x.csv",
-    "Yuri": "./task/resources/csc2/freq_space_TY_uniform_mix_12x.csv",
-    "Tina": "./task/resources/csc2/freq_space_TY_uniform_mix_12x.csv",
+    "Test": "./task/resources/csc2/freq_space_TY.csv",
+    "Yuri": "./task/resources/csc2/freq_space_TY.csv",
+    "Tina": "./task/resources/csc2/freq_space_TY.csv",
     "Buzz": "./task/resources/csc2/freq_space_SB.csv",
     "Sally": "./task/resources/csc2/freq_space_SB.csv"
   },
@@ -83,6 +83,7 @@
   "num_afc": 2,
   "choice_time": 1.5,
   "isi": 0.15,
+  "dot_interval": 0.15,
   "choice_delay": 0.2,
   "fixed_positions": false,
   "sequential": true,

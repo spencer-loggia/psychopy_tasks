@@ -5,6 +5,7 @@ The existing headless fixtures use 60 Hz and replace stimuli and hardware.
 """
 
 import math
+from itertools import product
 from pathlib import Path
 import random
 
@@ -12,12 +13,13 @@ import numpy as np
 
 from bin.afc_geometry import prepare_afc_placement
 from bin.afc_stimuli import load_afc_stimulus_space
-from bin.config import choice_delay_values, load_config, validate_config
+from bin.config import choice_delay_values, isi_values, load_config, validate_config
 from bin.dot_fixation import DotFixationGate, FIXATION_RADIUS_EPSILON_PX
 from bin.eye_tracking import EyeTrackerState
 from bin.eye_tracking_config import EyeTrackingSettings
 from bin.foraging_references import STATE_KEY, plan_references
 from bin.foraging_replay import replay_probability
+from bin.frame_timing import plan_frame_duration
 from task.active_foraging_timing import reward_interval_duration
 from tests.test_active_foraging_fixation import ActiveForagingFixationTests
 from tests.test_rsvp import RSVPTaskTests
@@ -37,6 +39,7 @@ def active_trial(af, **gaze):
         timeout=af["saccade_wait_timeout_s"],
         hold_cue=af["self_initiation"],
         require_hold=af["hold_before_choice"],
+        dot_interval=af["dot_interval"],
         **fields(
             af,
             "sequential",
@@ -65,7 +68,9 @@ def active_timeline(af, acceptance_s):
         "choice_start",
     )
     ms = [(times[name] - times[names[0]]) / 1e6 for name in names]
-    print(f"AF with {af['choice_delay'] * 1000:g} ms delay, acceptance {acceptance_s * 1000:g} ms after each dot")
+    print(f"AF with {af['dot_interval'] * 1000:g} ms dot interval, {af['isi'] * 1000:g} ms gap, "
+          f"{af['choice_delay'] * 1000:g} ms delay, "
+          f"acceptance {acceptance_s * 1000:g} ms after each dot")
     print("  " + ", ".join(f"{k} {v:.2f}" for k, v in zip(names, ms)))
     print(f"  SOA {ms[4]-ms[1]:.2f} ms, second onset to go {ms[6]-ms[4]:.2f} ms")
     return np.array(ms)
@@ -222,22 +227,36 @@ def sampling_checks(af, rsvp):
 
 
 def main():
-    af = validate_config(load_config("config_files/csc2/af_ephys_20261218.json"))
+    af = validate_config(load_config("config_files/csc2/af_ephys_20261218.json"), allow_isi_list=True)
     rsvp = validate_config(load_config("config_files/csc2/ephys_rsvp_fixation.json"))
     print("60 Hz simulations, relative times in milliseconds")
     delays = choice_delay_values(af["choice_delay"])
-    np.testing.assert_equal(delays, (0.15, 0.30, 0.45))
-    for delay in delays:
-        trial = dict(af, choice_delay=delay)
-        for acceptance, frames in (
-            (af["fixation_criteria_s"], [0, 9, 24, 33, 42, 57]),
-            (0.320, [0, 20, 35, 44, 64, 79]),
-        ):
-            timeline = active_timeline(trial, acceptance)
-            np.testing.assert_allclose(timeline[:-1], np.array(frames) * 1000 / 60, atol=0.001)
-            np.testing.assert_allclose(timeline[-1] - timeline[-2], delay * 1000, atol=0.001)
+    gaps = tuple(dict.fromkeys(isi_values(af["isi"])))
+    dot_interval = af.get("dot_interval", "isi")
+    if dot_interval == "isi":
+        interval_pairs = [(gap, gap) for gap in gaps]
+    else:
+        dot_slots = dict.fromkeys(isi_values(dot_interval, field="dot_interval"))
+        interval_pairs = list(product(gaps, dot_slots))
+    image_frames = plan_frame_duration(af["duration"], 60, minimum_frames=1).frame_count
+    for isi, dot_wait in interval_pairs:
+        isi_frames = plan_frame_duration(isi, 60).frame_count
+        dot_minimum = plan_frame_duration(dot_wait, 60, minimum_frames=1).frame_count
+        for delay in dict.fromkeys(delays):
+            delay_frames = plan_frame_duration(delay, 60).frame_count
+            trial = dict(af, isi=isi, dot_interval=dot_wait, choice_delay=delay)
+            for acceptance in (af["fixation_criteria_s"], 0.320):
+                dot_frames = max(dot_minimum, math.ceil(acceptance * 60 - 1e-9))
+                second_dot = dot_frames + image_frames + isi_frames
+                second_off = second_dot + dot_frames + image_frames
+                frames = (0, dot_frames, dot_frames + image_frames, second_dot,
+                          second_dot + dot_frames, second_off, second_off + delay_frames)
+                timeline = active_timeline(trial, acceptance)
+                np.testing.assert_allclose(timeline, np.array(frames) * 1000 / 60, atol=0.001)
+    earliest_isi, earliest_dot = min(interval_pairs, key=lambda pair: pair[1])
     _, events, meta, *_ = active_trial(
-        dict(af, choice_delay=delays[0]), schedule=[(af["fixation_criteria_s"], 1), (0.2, None)]
+        dict(af, isi=earliest_isi, dot_interval=earliest_dot, choice_delay=delays[0]),
+        schedule=[(af["fixation_criteria_s"], 1), (max(earliest_dot, af["fixation_criteria_s"]) + 0.1, None)],
     )
     names = [e["event"] for e in events]
     if not meta.get("fixation_broken") or "option_1_on" not in names or "choice_start" in names:

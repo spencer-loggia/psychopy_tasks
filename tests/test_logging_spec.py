@@ -342,6 +342,28 @@ class LoggingSpecTests(unittest.TestCase):
             finally:
                 bundle.close()
 
+    def test_task_flip_rows_inherit_only_their_exact_visual_sync_transition(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            bundle = SessionLogBundle(output_root=tmpdir, task_name="active_foraging", config_name="sync")
+            try:
+                event_log = bundle.event_logger
+                timestamp = bundle.session_clock.origin_perf_ns + 1_000_000
+                event_log.log_event(trial_num=None, event="sync_bar_flip", event_type="frame_flip",
+                                    timestamp_perf_ns=timestamp, sync_transition_num=12, sync_phase=1)
+                event_log.log_event(trial_num=None, event="sync_signal_on", event_type="signal",
+                                    timestamp_perf_ns=timestamp + 20_000, sync_transition_num=12, sync_phase=1)
+                for event, actual in (("option_1_off", timestamp), ("option_2_dot", timestamp),
+                                      ("option_2_on", timestamp + 1)):
+                    event_log.log_frame_flip(trial_num=1, event=event, timestamp_perf_ns=actual)
+            finally:
+                bundle.close()
+            with event_log.path.open() as handle:
+                rows = {row["event"]: row for row in csv.DictReader(handle, delimiter="\t")}
+            for event in ("option_1_off", "option_2_dot"):
+                self.assertEqual((rows[event]["sync_transition_num"], rows[event]["sync_phase"]), ("12", "1"))
+            self.assertEqual(rows["option_2_on"]["sync_transition_num"], "")
+            self.assertEqual(int(rows["sync_signal_on"]["task_time_ns"]) - int(rows["option_1_off"]["task_time_ns"]), 20_000)
+
     def test_trial_sequence_uses_trial_cue_event(self):
         definitions, _ = load_task_event_definitions("afc_trial_sequence")
 

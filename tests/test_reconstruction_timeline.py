@@ -109,6 +109,23 @@ class TimelineTests(unittest.TestCase):
         self.assertIsNone(timeline.scenes[-1].scene['cross'])
         self.assertEqual(timeline.scenes[-1].scene['sync'], {'phase': 1, 'height': 25})
 
+    def test_aligned_rsvp_sync_and_stimulus_share_one_scene_per_swap(self):
+        block = self.block('rsvp', updates={'sync_bar': {'enabled': True}},
+                           messages=[(2, 'trial_loaded trial_num=1 trial_option_meta=[(2, 3, 4)]')],
+                           events=[(100, 'sync_bar_flip', '', {'sync_phase': 1}),
+                                   (101, 'sync_signal_on', '', {'event_type': 'signal'}),
+                                   (100, 'option_1_on', 1, {}),
+                                   (200, 'sync_bar_flip', '', {'sync_phase': 0}),
+                                   (201, 'sync_signal_off', '', {'event_type': 'signal'}),
+                                   (200, 'option_1_off', 1, {})])
+        onset, offset = load_block(block).scenes
+        self.assertEqual(onset.events, ('sync_bar_flip', 'option_1_on'))
+        self.assertEqual(onset.scene['sync']['phase'], 1)
+        self.assertEqual(len(onset.scene['stimuli']), 1)
+        self.assertEqual(offset.events, ('sync_bar_flip', 'option_1_off'))
+        self.assertEqual(offset.scene['sync']['phase'], 0)
+        self.assertEqual(offset.scene['stimuli'], [])
+
     def test_unknown_visual_event_is_an_error(self):
         with self.assertRaisesRegex(ValueError, 'Unsupported visual event'):
             load_block(self.block(events=[(100, 'future_scene', 1, {})]))

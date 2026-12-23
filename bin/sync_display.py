@@ -9,11 +9,42 @@ from __future__ import annotations
 import atexit
 import ctypes
 import math
+from pathlib import Path
 import time
 
 from . import frame_timing
 from .sync_bar import BIT_RATE_HZ, SyncBar, SyncBarConfig
-from .video_playback import is_raspberry_pi
+from .video_playback import is_raspberry_pi, raspberry_pi_model
+
+
+def open_header_gpio_chip(gpio):
+    """Open the controller serving the header and return its handle and chip number."""
+    model = raspberry_pi_model().lower()
+    if "raspberry pi 5" not in model and "raspberry pi compute module 5" not in model:
+        handle = gpio.gpiochip_open(0)
+        if handle < 0:
+            raise RuntimeError(f"gpiochip_open returned {handle}")
+        return handle, 0
+
+    # Linux assigns gpiochip device numbers. RP1 owns the Pi 5 header lines.
+    for device in sorted(Path("/dev").glob("gpiochip[0-9]*")):
+        number = device.name.removeprefix("gpiochip")
+        if not number.isdecimal():
+            continue
+        try:
+            handle = gpio.gpiochip_open(int(number))
+        except Exception:
+            continue
+        if handle < 0:
+            continue
+        try:
+            info = gpio.gpio_get_chip_info(handle)
+            if isinstance(info, (list, tuple)) and len(info) == 4 and info[0] == 0 and info[3] == "pinctrl-rp1":
+                return handle, int(number)
+        except Exception:
+            pass
+        gpio.gpiochip_close(handle)
+    raise RuntimeError("Could not open the RP1 header GPIO controller (pinctrl-rp1)")
 
 
 class PendingSceneBuffer:
@@ -142,18 +173,18 @@ class SyncDisplay:
 
     def _present(self, args, kwargs, *, allow_random, task_transition=None):
         queued = len(self.win._toCall)
+        captures = [item for item in self.win._toCall
+                    if item["function"] is frame_timing.capture_perf_counter_on_flip]
+        # A single swap changes both the task scene and bar. Share its existing
+        # visual clock capture so downstream reconstruction can group the rows.
+        capture = captures[0]["args"][0] if captures else None
         target = self._next_refresh(time.perf_counter()) + self.frame_duration_s / 2
-        if allow_random and task_transition is None:
-            self.bar.prepare_flip(target)
-        else:
-            self.bar.prepare_flip(target, allow_random=allow_random, task_transition=task_transition)
+        self.bar.prepare_flip(target, allow_random=allow_random, task_transition=task_transition, flip_capture=capture)
         self.win.callOnFlip(self._capture_flip)
         # Keep the display timestamp and GPIO edge ahead of task callbacks
         # (which may reset input devices or do more expensive bookkeeping).
         sync_callbacks = self.win._toCall[queued:]
         self.win._toCall[queued:] = []
-        captures = [item for item in self.win._toCall
-                    if item["function"] is frame_timing.capture_perf_counter_on_flip]
         self.win._toCall[:] = [item for item in self.win._toCall
                               if item["function"] is not frame_timing.capture_perf_counter_on_flip]
         self.win._toCall[:0] = captures + sync_callbacks[-1:] + sync_callbacks[:-1]
@@ -317,9 +348,8 @@ def configure_sync_bar(
     if sync_pin is not None:
         try:
             import lgpio
-            chip = lgpio.gpiochip_open(0)
-            if chip < 0:
-                raise RuntimeError(f"gpiochip_open returned {chip}")
+
+            chip, chip_number = open_header_gpio_chip(lgpio)
             gpio = lgpio
             result = gpio.gpio_claim_output(chip, sync_pin, 0)
             if result < 0:
@@ -335,11 +365,10 @@ def configure_sync_bar(
                 ) from exc
             if msg_logger is not None:
                 msg_logger.log("WARN", f"sync_gpio_unavailable pin={sync_pin} error={exc}")
-        else:
-            if msg_logger is not None:
-                msg_logger.log("INFO", f"sync_gpio_ready pin={sync_pin} chip=0")
     display = None
     try:
+        if gpio is not None and msg_logger is not None:
+            msg_logger.log("INFO", f"sync_gpio_ready pin={sync_pin} chip={chip_number}")
         preview_callback = None
         if experimenter_preview is not None:
             experimenter_preview.configure_sync_bar(config.height, win.size, rotation_degrees)

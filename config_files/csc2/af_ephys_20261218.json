@@ -10,9 +10,9 @@
   "add_re_present_stimuli": true,
 
   "freq_space_tsv": {
-    "Test": "./task/resources/csc2/freq_space_TY_uniform_mix_12x.csv",
-    "Yuri": "./task/resources/csc2/freq_space_TY_uniform_mix_12x.csv",
-    "Tina": "./task/resources/csc2/freq_space_TY_uniform_mix_12x.csv",
+    "Test": "./task/resources/csc2/freq_space_TY_uniform_mix_7x.csv",
+    "Yuri": "./task/resources/csc2/freq_space_TY_uniform_mix_7x.csv",
+    "Tina": "./task/resources/csc2/freq_space_TY_uniform_mix_7x.csv",
     "Buzz": "./task/resources/csc2/freq_space_SB.csv",
     "Sally": "./task/resources/csc2/freq_space_SB.csv"
   },
@@ -108,8 +108,9 @@
   "duration": 0.25,
   "num_afc": 2,
   "choice_time": 1.5,
-  "isi": 0.15,
-  "choice_delay": [0.15, 0.3, 0.45],
+  "isi": [0.1, 0.15, 0.2],
+  "dot_interval": 0.15,
+  "choice_delay": [0.2, 0.3, 0.4],
   "fixed_positions": false,
   "sequential": true,
   "is_memory": true,

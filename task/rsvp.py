@@ -44,6 +44,10 @@ from task.rsvp_timing import BEHAVIOR_FIELDS, RSVPSequence
 from bin.automatic_recalibration import poll_manual_recalibration, set_recalibration_targets
 
 
+_LOG_CHECKPOINT_INTERVAL_S = 5.0
+_TRIAL_PREPARATION_TIMEOUT_S = 30.0
+
+
 class _ExitRequested(Exception):
     pass
 
@@ -78,6 +82,7 @@ def run_task(cfg, *, screen_config, config_path=None):
         eye_settings, fixation_criteria_s=cfg.get("fixation_criteria_s", 0.2),
         fixation_window_radius=cfg.get("fixation_window_radius", 100), sustained=True,
         blink_tolerance_s=cfg.get("fixation_blink_tolerance_s", 0.3),
+        allow_blink_prefix=True,
     ) if eye_settings is not None else None
     policy = SustainedFixationReward(
         gate, fixation_reward_interval=cfg.get("fixation_reward_interval"),
@@ -199,9 +204,6 @@ def run_task(cfg, *, screen_config, config_path=None):
             trial_generator_func=sampler, config=worker_cfg,
             buffer_size=max(1, int(cfg.get("buffer_len_trials", 5))), start_idx=1,
         )
-        if affinity.get("main_cpu_affinity"):
-            set_process_cpu_affinity(affinity["main_cpu_affinity"])
-
         def controls():
             nonlocal reward_busy_until_s
             for edge in pump.drain_edges():
@@ -365,6 +367,7 @@ def run_task(cfg, *, screen_config, config_path=None):
 
         def prepare():
             payload = None
+            preparation_deadline = time.perf_counter() + _TRIAL_PREPARATION_TIMEOUT_S
             while payload is None:
                 controls()
                 if timeout_active:
@@ -374,6 +377,8 @@ def run_task(cfg, *, screen_config, config_path=None):
                         service_background_presenter(
                             deadline_perf_s=deadline if time.perf_counter() < deadline else None,
                         )
+                if time.perf_counter() >= preparation_deadline:
+                    raise RuntimeError("RSVP stimulus preparation timed out")
                 payload = buffer.get_next_trial(timeout=0.01)
             pairs, metadata, rendered = decode_sampled_trial(payload)
             pair = pairs[0]
@@ -392,6 +397,8 @@ def run_task(cfg, *, screen_config, config_path=None):
         # All textures for an uninterrupted block are prepared before its cue.
         # Only interrupted ordinary items need a new draw during timeout.
         prepared = deque(prepare() for _ in range(n))
+        if affinity.get("main_cpu_affinity"):
+            set_process_cpu_affinity(affinity["main_cpu_affinity"])
         if luminance_level_dist is None:
             sampling = ("uniform_and_active_foraging_replay" if sampler.pool else
                         "uniform_base_pairs_and_luminance_with_replacement")
@@ -455,6 +462,7 @@ def run_task(cfg, *, screen_config, config_path=None):
                      f"duration={duration:.6f}s-> {sequence.duration.frame_count}fr({sequence.duration.scheduled_s:.6f}s) "
                      f"iti={iti:.6f}s-> {sequence.iti.frame_count}fr({sequence.iti.scheduled_s:.6f}s)")
         messages.log("INFO", f"task_ready n_trials={n} prepared_trials={len(prepared)}")
+        logs.flush()
         event_driven = cfg.get("sync_override", False)
         sync_display = utils.configure_sync_bar(
             win, cfg.get("sync_bar"), sync_pin=cfg.get("sync_pin", 18), event_logger=logger,
@@ -462,14 +470,42 @@ def run_task(cfg, *, screen_config, config_path=None):
             rotation_degrees=rotation, frame_duration_s=frame_s, msg_logger=messages,
             block_context_symbol=cfg.get("block_context_symbol"), event_driven=event_driven,
         )
-        if event_driven:
-            sequence.sync_display = sync_display
-        event_sync_active = sequence.sync_display is not None
+        sequence.sync_display = sync_display
+        sync_active = sync_display is not None
+        next_log_checkpoint_s = next_recording_check_s = time.perf_counter()
+
+        def flush_logs():
+            nonlocal next_log_checkpoint_s, next_recording_check_s
+            logs.flush()
+            next_log_checkpoint_s = next_recording_check_s = time.perf_counter() + _LOG_CHECKPOINT_INTERVAL_S
+
+        def checkpoint_logs(*, next_flip_s=None):
+            nonlocal next_recording_check_s
+            now_s = time.perf_counter()
+            if now_s < next_log_checkpoint_s:
+                return
+            if next_flip_s is None or now_s + 3 * frame_s < next_flip_s:
+                flush_logs()
+            elif logs.eye_tracking is not None and now_s >= next_recording_check_s:
+                # Keep checking the recorder even when late gaze leaves no
+                # room to write the buffered TSV rows during this grey gap.
+                logs.eye_tracking.check_recording_error()
+                next_recording_check_s = now_s + _LOG_CHECKPOINT_INTERVAL_S
+
+        flush_logs()
 
         def poll_acquisition():
-            return poll() or policy.active
+            if poll() or policy.active:
+                return True
+            checkpoint_logs()
+            return False
 
-        acquisition_poll = poll_acquisition if event_sync_active else poll
+        def poll_timeout():
+            if poll():
+                return True
+            checkpoint_logs(next_flip_s=policy.blocked_until_s if not touch_down else None)
+            return False
+
         while sequence.completed_trials < n:
             interrupted = None
             timeout_active = False
@@ -490,7 +526,7 @@ def run_task(cfg, *, screen_config, config_path=None):
                 sequence.set_sync_idle(True)
                 while not policy.active and interrupted is None:
                     wait_until(time.perf_counter() + AFC_INPUT_POLL_INTERVAL_S,
-                               poll_callback=acquisition_poll, protect_deadline=not event_sync_active)
+                               poll_callback=poll_acquisition, protect_deadline=not sync_active)
             else:
                 # Check touch/exit first, then start the normal reward schedule
                 # immediately, without a cue flip or fixation dwell.
@@ -512,7 +548,8 @@ def run_task(cfg, *, screen_config, config_path=None):
                     if current_item["re_presentation_fallback"] and not warned_exhausted:
                         messages.log("WARN", f"{REPLAY_KEY} exhausted for new draws, using fresh RSVP draws")
                         warned_exhausted = True
-                    if not completed and (current_item.get("outcome") == "blink" or replay_index is not None):
+                    if not completed and (current_item.get("outcome") in {"blink", "unconfirmed_loss"}
+                                          or replay_index is not None):
                         # Preserve this texture for a later valid attempt without
                         # drawing a replacement in the middle of a fixation bout.
                         prepared.append(current_item)
@@ -524,6 +561,8 @@ def run_task(cfg, *, screen_config, config_path=None):
                 target = offset.actual_perf_s + sequence.iti.scheduled_s
                 if sequence.completed_trials == n:
                     sequence.finish_iti(offset.actual_perf_s)
+                else:
+                    checkpoint_logs(next_flip_s=target)
             if interrupted == "experimenter_exit":
                 raise _ExitRequested
             if interrupted is not None:
@@ -536,7 +575,7 @@ def run_task(cfg, *, screen_config, config_path=None):
                 show_preview()
                 timeout_active = True
                 sequence.set_sync_idle(True)
-                logs.flush()
+                flush_logs()
                 while len(prepared) < n - sequence.completed_trials:
                     prepared.append(prepare())
                 poll()
@@ -544,10 +583,10 @@ def run_task(cfg, *, screen_config, config_path=None):
                     raise _ExitRequested
                 while time.perf_counter() < policy.blocked_until_s or touch_down:
                     now = time.perf_counter()
-                    timed_wait = event_sync_active and now < policy.blocked_until_s
+                    timed_wait = sync_active and now < policy.blocked_until_s
                     deadline = policy.blocked_until_s if timed_wait else now + AFC_INPUT_POLL_INTERVAL_S
-                    wait_until(deadline, poll_callback=poll,
-                               protect_deadline=timed_wait or not event_sync_active)
+                    wait_until(deadline, poll_callback=poll_timeout,
+                               protect_deadline=timed_wait or not sync_active)
                     if interrupted == "experimenter_exit":
                         raise _ExitRequested
         return status
@@ -585,17 +624,26 @@ def run_task(cfg, *, screen_config, config_path=None):
                 if preview is not None:
                     preview.close()
             finally:
-                if win is not None:
-                    utils.close_task_window(win)
-                if logs is not None:
-                    logs.message_logger.log("INFO", f"session_end status={status} "
-                        f"total_trials={sequence.trial_num if sequence else 0} "
-                        f"completed_trials={sequence.completed_trials if sequence else 0}")
-                    logs.close()
-                elif live_settings is not None:
-                    live_settings.close(None)
-                if affinity.get("current_affinity"):
-                    set_process_cpu_affinity(affinity["current_affinity"])
+                try:
+                    if win is not None:
+                        utils.close_task_window(win)
+                except Exception as exc:
+                    status = "error"
+                    if logs is not None:
+                        logs.message_logger.log("ERROR", f"display_cleanup_failed error={type(exc).__name__}: {exc}")
+                    raise
+                finally:
+                    try:
+                        if logs is not None:
+                            logs.message_logger.log("INFO", f"session_end status={status} "
+                                f"total_trials={sequence.trial_num if sequence else 0} "
+                                f"completed_trials={sequence.completed_trials if sequence else 0}")
+                            logs.close()
+                        elif live_settings is not None:
+                            live_settings.close(None)
+                    finally:
+                        if affinity.get("current_affinity"):
+                            set_process_cpu_affinity(affinity["current_affinity"])
 
 
 def main():

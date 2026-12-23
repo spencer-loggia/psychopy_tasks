@@ -136,6 +136,14 @@ class OutcomeTimingTests(unittest.TestCase):
             self._run(pulses=2, poll=fail_when_pumping, set_pump=outputs.append)
         self.assertEqual(outputs, [1, 0])
 
+    def test_failed_pump_write_is_not_logged_as_delivered(self):
+        pump = Mock(side_effect=[OSError("DAQ rejected pump on"), None])
+        logger = Mock()
+        with self.assertRaisesRegex(OSError, "DAQ rejected pump on"):
+            self._run(pulses=2, set_pump=pump, logger=logger)
+        self.assertEqual([call.args for call in pump.call_args_list], [(1,), (0,)])
+        self.assertEqual([call.kwargs["event"] for call in logger.log_signal.call_args_list], ["pump_off"])
+
     def test_zero_duration_preserves_actual_flip_without_noop_hardware_events(self):
         for timeout in (False, True):
             with self.subTest(timeout=timeout):

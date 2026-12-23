@@ -250,8 +250,10 @@ class ReferenceExperimentTests(unittest.TestCase):
         self.manager.finish_block(first)
         self.assertEqual(self.progress()["current_position"], 3)
         self.assertEqual(json.loads(first.config_path.read_text())["reference_info"]["num_shown"], 3)
-        # A final visible image on abort counts despite the missing behavior row.
-        self.assertEqual(sum(int(r["is_catch_trial"]) for r in read_table(first.output_dir / "behavior_log.tsv")), 2)
+        # A visible image on abort counts in both the reference history and behavior log.
+        behavior = read_table(first.output_dir / "behavior_log.tsv")
+        self.assertEqual(sum(int(row["is_catch_trial"]) for row in behavior), 3)
+        self.assertEqual(behavior[-1]["trial_status"], "aborted")
         other = self.prepare("rsvp")
         other_cfg = json.loads(other.config_path.read_text())
         self.assertNotIn(refs.STATE_KEY, other_cfg)
@@ -410,7 +412,9 @@ class ReferenceExperimentTests(unittest.TestCase):
         self.assertEqual(len(luminance_seeds), 1)
         for cycle in range(total // cycle_size):
             observed = luminance_by_cycle[cycle]
-            self.assertEqual(Counter(observed.values()), {3: cycle_size // 2, 7: cycle_size // 2})
+            luminance_counts = Counter(observed.values())
+            self.assertEqual(set(luminance_counts), {3, 7})
+            self.assertCountEqual(luminance_counts.values(), [cycle_size // 2, (cycle_size + 1) // 2])
             if cycle:
                 for identity, value in observed.items():
                     self.assertNotEqual(luminance_by_cycle[cycle - 1][identity], value)

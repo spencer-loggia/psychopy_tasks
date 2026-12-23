@@ -5,14 +5,13 @@ from __future__ import annotations
 import json
 import os
 import shutil
-import signal
 import subprocess
 import sys
-import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Optional, Sequence
 
+from bin.bounded_process import run_command_bounded, terminate_process
 from interface.experiment_history import ExperimentHistory, HISTORY_SYNC_EXCLUDES
 from interface.subject_calibration import (
     CALIBRATION_CACHE_DIRECTORY, CALIBRATION_SYNC_EXCLUDE, SubjectCalibrationStore,
@@ -25,7 +24,6 @@ REMOTE_DIRECTORY_PROBE_TIMEOUT_S = 5.0
 RSYNC_IO_TIMEOUT_SECONDS = 30
 UPLOAD_COMPLETE_FILENAME = ".upload_complete"
 UPLOAD_MARKER_TIMEOUT_S = 30.0
-PROCESS_KILL_SIGNAL = getattr(signal, "SIGKILL", signal.SIGTERM)
 
 
 _UPLOAD_MARKER_SCRIPT = r"""
@@ -114,54 +112,6 @@ sys.stdout.write(json.dumps(result))
 """
 
 
-def run_command_bounded(
-    command: Sequence[str],
-    *,
-    timeout_s: float,
-    cwd: Optional[Path] = None,
-    check: bool = False,
-) -> subprocess.CompletedProcess:
-    """Run a captured text command without an unbounded post-timeout wait.
-
-    Unlike ``subprocess.run(timeout=...)`` on POSIX, this function does not
-    wait forever after sending SIGKILL if the child is stuck in an
-    uninterruptible filesystem syscall.  Such a child is handed to a daemon
-    reaper and ``TimeoutExpired`` is raised promptly.
-    """
-    args = list(command)
-    timeout_s = max(0.0, float(timeout_s))
-    process = subprocess.Popen(
-        args,
-        cwd=cwd,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        start_new_session=os.name == "posix",
-    )
-    try:
-        stdout, stderr = process.communicate(timeout=timeout_s)
-    except subprocess.TimeoutExpired as exc:
-        terminate_process(process, process_group=os.name == "posix")
-        _close_process_pipes(process)
-        raise subprocess.TimeoutExpired(
-            args,
-            timeout_s,
-            output=exc.output,
-            stderr=exc.stderr,
-        ) from None
-
-    completed = subprocess.CompletedProcess(args, process.returncode, stdout, stderr)
-    if check and completed.returncode != 0:
-        raise subprocess.CalledProcessError(
-            completed.returncode,
-            completed.args,
-            output=completed.stdout,
-            stderr=completed.stderr,
-        )
-    return completed
-
-
 def mounted_filesystem_type(path: Path) -> Optional[str]:
     """Return the containing filesystem type, preserving probe failure details."""
     try:
@@ -188,33 +138,6 @@ class DirectoryProbeResult:
     is_directory: bool
     has_entries: bool
     error: Optional[str] = None
-
-
-def _reap_process_in_background(process: subprocess.Popen) -> None:
-    """Eventually reap an uninterruptible child without blocking its caller."""
-
-    def reap() -> None:
-        try:
-            process.wait()
-        except (OSError, subprocess.SubprocessError):
-            pass
-
-    threading.Thread(
-        target=reap,
-        name="remote-filesystem-process-reaper",
-        daemon=True,
-    ).start()
-
-
-def _close_process_pipes(process: subprocess.Popen) -> None:
-    for stream_name in ("stdin", "stdout", "stderr"):
-        stream = getattr(process, stream_name, None)
-        if stream is None:
-            continue
-        try:
-            stream.close()
-        except OSError:
-            pass
 
 
 def probe_remote_directory(
@@ -427,86 +350,3 @@ class ExperimentDataSync:
     @staticmethod
     def _recency_key(path: Path) -> tuple[int, str]:
         return path.stat().st_mtime_ns, path.name
-
-
-def _signal_process(
-    process: subprocess.Popen,
-    signal_number: int,
-    *,
-    process_group: bool,
-) -> None:
-    if process_group and hasattr(os, "killpg"):
-        try:
-            os.killpg(process.pid, signal_number)
-            return
-        except OSError:
-            pass
-    if signal_number == signal.SIGTERM:
-        process.terminate()
-    else:
-        process.kill()
-
-
-def _kill_remaining_process_group(process: subprocess.Popen) -> None:
-    """Best-effort cleanup for descendants left after the group leader exits."""
-    if not hasattr(os, "killpg"):
-        return
-    try:
-        os.killpg(process.pid, PROCESS_KILL_SIGNAL)
-    except OSError:
-        pass
-
-
-def terminate_process(
-    process: subprocess.Popen,
-    *,
-    timeout_s: float = 0.25,
-    process_group: bool = False,
-) -> bool:
-    """Stop a process with bounded waits; return whether it was reaped."""
-    if process.poll() is not None:
-        if process_group:
-            _signal_process(
-                process,
-                signal.SIGTERM,
-                process_group=True,
-            )
-            _kill_remaining_process_group(process)
-        return True
-    timeout_s = max(0.0, float(timeout_s))
-    try:
-        _signal_process(
-            process,
-            signal.SIGTERM,
-            process_group=process_group,
-        )
-        process.wait(timeout=timeout_s)
-        if process_group:
-            _kill_remaining_process_group(process)
-        return True
-    except OSError:
-        if process.poll() is not None:
-            if process_group:
-                _kill_remaining_process_group(process)
-            return True
-    except subprocess.TimeoutExpired:
-        pass
-
-    try:
-        _signal_process(
-            process,
-            PROCESS_KILL_SIGNAL,
-            process_group=process_group,
-        )
-        process.wait(timeout=timeout_s)
-        return True
-    except OSError:
-        if process.poll() is not None:
-            if process_group:
-                _kill_remaining_process_group(process)
-            return True
-    except subprocess.TimeoutExpired:
-        pass
-
-    _reap_process_in_background(process)
-    return False

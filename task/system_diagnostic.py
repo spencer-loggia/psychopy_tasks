@@ -74,32 +74,30 @@ def probe_psychopy() -> tuple[dict[str, Any], Optional[object]]:
 
 
 def probe_gpio() -> dict[str, Any]:
-    chip = None
+    handle = None
     lgpio = None
     try:
+        from bin.sync_display import open_header_gpio_chip
+
         lgpio = importlib.import_module("lgpio")
-        chip = lgpio.gpiochip_open(0)
-        if isinstance(chip, int) and chip < 0:
-            raise RuntimeError(f"gpiochip_open(0) returned error code {chip}")
+        handle, number = open_header_gpio_chip(lgpio)
         return _check(
             "Raspberry Pi GPIO",
             "pass",
-            "lgpio imported and GPIO chip 0 opened successfully",
+            f"lgpio opened header controller gpiochip{number}",
         )
     except Exception as exc:
         error = _error_text(exc)
         return _check(
             "Raspberry Pi GPIO",
             "fail",
-            "GPIO chip 0 is not available through lgpio",
+            "The header GPIO controller is unavailable through lgpio",
             error=error,
         )
     finally:
-        if lgpio is not None and chip is not None and not (
-            isinstance(chip, int) and chip < 0
-        ):
+        if lgpio is not None and handle is not None:
             try:
-                lgpio.gpiochip_close(chip)
+                lgpio.gpiochip_close(handle)
             except Exception:
                 pass
 

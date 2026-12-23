@@ -55,6 +55,10 @@ class TaskProcessLoggingTests(unittest.TestCase):
                      patch("interface.touch_interface.sys.stderr", shell):
                     result = self.app._run_block(self.block)
                 self.assertEqual(result.returncode, exit_code)
+                status = {0: "completed", 1: "failed", 130: "stopped"}[exit_code]
+                self.app.experiment.finish_block.assert_called_with(
+                    self.block, task_status=status, task_exit_code=exit_code,
+                )
                 output = self.log_path.read_text()
                 self.assertTrue(output.startswith("task output\n"))
                 self.assertIn("x" * 1_000_000, output)
@@ -89,6 +93,15 @@ class TaskProcessLoggingTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "footer did not complete"):
                 self.app._run_block(self.block)
         self.assertIn("RuntimeError: original preview crash", shell.getvalue())
+
+    def test_partial_sync_header_marks_even_zero_exit_as_failed(self):
+        self.script.write_text("pass\n")
+        (self.directory / "sync_protocol.json").write_text('{"start_complete": false, "end_complete": false}')
+        with self.assertRaisesRegex(RuntimeError, "header did not complete"):
+            self.app._run_block(self.block)
+        self.app.experiment.finish_block.assert_called_once_with(
+            self.block, task_status="failed", task_exit_code=0,
+        )
 
     def test_failed_loop_shows_saved_diagnostics_and_does_not_start_another_block(self):
         self.script.write_text("raise ValueError('display failure')\n")

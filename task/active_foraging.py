@@ -21,6 +21,9 @@ Config keys required/additional:
   hold_cue_to_init_time_s
 - choice_period_idicator_tone: optional 50 ms buzzer pulse at choice onset (default false)
 - choice_delay: seconds or a list of seconds sampled per attempt (null/None means zero)
+- isi: inter-offer gap in seconds or a list of seconds sampled per attempt
+- dot_interval: the pre-offer dot interval, independently sampled from a list or
+  linked to the current ISI draw with "isi" (default)
 - pump_delay_time: delay in seconds between a rewarded choice and the first pump pulse
 - inter_pump_interval: optional delay in seconds between pump pulses; defaults to pump_pulse_time_seconds
 - The reward interval reserves the longest configured pump train for every non-timeout
@@ -91,7 +94,7 @@ from bin.automatic_recalibration import OffsetRecalibration, poll_manual_recalib
 from bin.network_events import load_network_event_settings
 from bin.task_lifecycle import USER_EXIT_CODE
 import numpy as np
-from bin.config import choice_delay_values, load_config, resolve_subject_mapped_value, validate_config, validate_sync_override
+from bin.config import choice_delay_values, isi_values, load_config, resolve_subject_mapped_value, validate_config, validate_sync_override
 from bin.initiation import INITIATION_CONFIG_KEYS, initiation_cue_position, resolve_initiation_config
 from bin.screen import (
     ExperimenterPreview,
@@ -118,7 +121,9 @@ INITIATION_HITBOX_SCALE = INITIATION_HITBOX_SIZE_PX / INITIATION_CUE_SIZE_PX
 
 def _build_behavior_fieldnames(num_afc: int) -> List[str]:
     fieldnames = ["trial_num", "pump_pulse_time", "fixation_window_radius", "min_center_distance_px", "choice_delay_s",
-                  "initiation_task_time_ns", "initiation_cue_release_task_time_ns"]
+                  "isi_s", "scheduled_isi_s", "isi_frames",
+                  "dot_interval_s", "scheduled_dot_interval_s", "dot_interval_frames",
+                  "initiation_task_time_ns", "initiation_cue_release_task_time_ns", "trial_status", "outcome_status"]
     for opt_idx in range(int(num_afc)):
         fieldnames.extend([
             f"shape_{opt_idx}", f"color_{opt_idx}", f"lum_{opt_idx}",
@@ -143,6 +148,9 @@ def _build_behavior_fieldnames(num_afc: int) -> List[str]:
 
 
 def parse_args():
+    def dot_interval_argument(value):
+        return value if value == "isi" else float(value)
+
     p = argparse.ArgumentParser(description="Active foraging task")
     p.add_argument(
         "--config",
@@ -179,7 +187,10 @@ def parse_args():
         default=None,
         help="Inter-trial interval (s); --ibi is a deprecated compatibility alias",
     )
-    p.add_argument("--isi", type=float, default=None, help="Pre-stimulus cue duration (s)")
+    p.add_argument("--isi", type=float, nargs="+", metavar="SECONDS",
+                   help="Inter-offer gap in seconds, or several values to sample per trial")
+    p.add_argument("--dot_interval", type=dot_interval_argument, nargs="+", metavar="SECONDS",
+                   help="Pre-offer dot duration in seconds, several values to sample, or 'isi' to link the draws")
     p.add_argument("--dot_size", type=int, default=None, help="Dot size in pixels")
     p.add_argument("--dot_color", type=int, nargs=3, default=None, help="Persistent dot RGB color 0-255")
     p.add_argument("--init_dot_color", type=int, nargs=3, default=None, help="Init pre-stimulus dot RGB color 0-255")
@@ -235,6 +246,13 @@ def parse_args():
     args = p.parse_args()
     if args.choice_delay and len(args.choice_delay) == 1:
         args.choice_delay = args.choice_delay[0]
+    if args.isi and len(args.isi) == 1:
+        args.isi = args.isi[0]
+    if args.dot_interval:
+        if len(args.dot_interval) == 1:
+            args.dot_interval = args.dot_interval[0]
+        elif "isi" in args.dot_interval:
+            p.error("--dot_interval accepts 'isi' as a single value")
     if args.display_margin is not None:
         if len(args.display_margin) not in (1, 4):
             p.error("--display_margin requires one value or four values: left right top bottom")
@@ -251,7 +269,7 @@ def run_task(
     duration: float,
     choice_time: float,
     iti: float,
-    isi: float,
+    isi: float | list[float],
     init_dot_color: Optional[Tuple[int, int, int]],
     dot_size: int,
     dot_color: Tuple[int, int, int],
@@ -317,6 +335,7 @@ def run_task(
     use_luminance_levels: Optional[list[int]] = None,
     sync_override: bool = False,
     luminance_level_dist: Optional[list[float]] = None,
+    dot_interval: float | list[float] | str = "isi",
 ):
     validate_choice_tone(choice_period_idicator_tone)
     validate_sync_override(sync_override)
@@ -332,18 +351,24 @@ def run_task(
     ) if ref_prob else None
     reference_probs = ordinary_probs if ref_prob and "luminance_levels" not in reference else None
     delays = choice_delay_values(choice_delay)
-    # Keep placement and stimulus sequences independent of the delay schedule.
+    intervals = isi_values(isi)
+    dot_linked_to_isi = dot_interval == "isi"
+    dot_intervals = intervals if dot_linked_to_isi else isi_values(dot_interval, field="dot_interval")
+    # Keep the timing draws independent from each other and from stimulus placement and selection.
     delay_rng = random.Random(None if seed is None else f"choice-delay:{seed}")
+    isi_rng = random.Random(None if seed is None else f"isi:{seed}")
+    dot_rng = random.Random(None if seed is None else f"dot-interval:{seed}")
     placement_distribution = normalize_placement_distribution(placement_distribution)
     validate_dot_fixation_config(
         wait_for_saccade_on_dot,
-        isi=isi,
+        isi=min(dot_intervals),
         eye_tracking_enabled=eye_tracking_config is not None,
         saccade_wait_timeout_s=saccade_wait_timeout_s,
         fixation_criteria_s=fixation_criteria_s,
         fixation_window_radius=fixation_window_radius,
         require_saccade_to_all_options=require_saccade_to_all_options,
         sequential=sequential,
+        interval_field="isi" if dot_linked_to_isi else "dot_interval",
     )
     dot_fixation_gate = (
         DotFixationGate(
@@ -440,7 +465,7 @@ def run_task(
             is_memory=bool(is_memory),
         )
         validate_requested_durations(
-            {"isi": isi, "choice_time": choice_time, "iti": iti,
+            {"choice_time": choice_time, "iti": iti,
              "timeout_duration_seconds": timeout_duration_seconds},
             positive={"choice_time"},
             context="active_foraging",
@@ -633,6 +658,33 @@ def run_task(
             "luminance_probabilities": reference_probs,
         }))
 
+    daqc2_outputs: Optional[DAQC2DigitalOutputs] = None
+    pump_output_on = pump_output_off = buzzer_output_on = buzzer_output_off = None
+    if raspi:
+        try:
+            daqc2_outputs = DAQC2DigitalOutputs(
+                address=int(daq_address), module_name=str(daq_module_name),
+            )
+            daqc2_outputs.open()
+            pump_output_on, pump_output_off = daqc2_outputs.bind_bit(int(pump_pin))
+            buzzer_output_on, buzzer_output_off = daqc2_outputs.bind_bit(int(buzz_pin))
+            pump_output_off()
+            buzzer_output_off()
+        except Exception as exc:
+            msg_logger.log("ERROR", f"DAQC2 DOUT initialization failed: {exc}")
+            for clear_output in (pump_output_off, buzzer_output_off):
+                if clear_output is not None:
+                    try:
+                        clear_output()
+                    except Exception:
+                        pass
+            session_logs.close()
+            raise
+        msg_logger.log("INFO", f"DAQC2 DOUT initialized address={int(daq_address)} "
+                       f"pump_dout={int(pump_pin)} buzz_dout={int(buzz_pin)}")
+    else:
+        msg_logger.log("INFO", "raspi=False; pump/buzzer events represent simulated output")
+
     win, main_screen, experimenter_screen = utils.setup_task_window(
         screen_config,
         bg_rgb_255=bg,
@@ -675,6 +727,15 @@ def run_task(
         msg_logger=msg_logger,
         context="active_foraging",
     )
+    minimum_dot_frames = int(dot_fixation_gate is not None)
+    isi_plans = {
+        value: plan_frame_duration(value, fps, minimum_frames=minimum_dot_frames if dot_linked_to_isi else 0)
+        for value in dict.fromkeys(intervals)
+    }
+    dot_plans = isi_plans if dot_linked_to_isi else {
+        value: plan_frame_duration(value, fps, minimum_frames=minimum_dot_frames)
+        for value in dict.fromkeys(dot_intervals)
+    }
     main_scene_size = resolve_scene_size(
         main_screen,
         fullscreen=bool(fullscreen),
@@ -761,7 +822,14 @@ def run_task(
             dur_fr, dur_s = _q(duration, at_least_one=True)
         else:
             dur_fr, dur_s = (0, 0.0)
-        isi_fr, isi_s = _q(isi, at_least_one=False)
+        isi_text = ", ".join(
+            f"{plan.requested_s:.6f}s-> {plan.frame_count}fr({plan.scheduled_s:.6f}s)"
+            for plan in isi_plans.values()
+        )
+        dot_text = ", ".join(
+            f"{plan.requested_s:.6f}s-> {plan.frame_count}fr({plan.scheduled_s:.6f}s)"
+            for plan in dot_plans.values()
+        )
         ch_fr, ch_s = _q(choice_time, at_least_one=False)
         delay_plans = [plan_frame_duration(delay, fps) for delay in delays]
         delay_text = ", ".join(
@@ -774,7 +842,8 @@ def run_task(
             (
                 f"timing_quantization_global fps={fps:.6f} frame_dur_s={frame_dur:.9f} "
                 f"duration={duration:.6f}s-> {dur_fr}fr({dur_s:.6f}s) "
-                f"isi={isi:.6f}s-> {isi_fr}fr({isi_s:.6f}s) "
+                f"isi={isi_text} "
+                f"dot_interval={dot_text} "
                 f"choice_time={choice_time:.6f}s-> {ch_fr}fr({ch_s:.6f}s) "
                 f"choice_delay={delay_text} "
                 f"iti={iti:.6f}s-> {iti_frames}fr({iti_s:.6f}s)"
@@ -842,40 +911,6 @@ def run_task(
     _show_preview_idle()
     pylogging.console.setLevel(pylogging.CRITICAL)
 
-    # Initialize hardware outputs if requested; do not fail the task if hardware
-    # libraries are unavailable.
-    daqc2_outputs: Optional[DAQC2DigitalOutputs] = None
-    pump_output_on = None
-    pump_output_off = None
-    buzzer_output_on = None
-    buzzer_output_off = None
-    if raspi:
-        try:
-            daqc2_outputs = DAQC2DigitalOutputs(
-                address=int(daq_address),
-                module_name=str(daq_module_name),
-            )
-            daqc2_outputs.open()
-            pump_output_on, pump_output_off = daqc2_outputs.bind_bit(int(pump_pin))
-            buzzer_output_on, buzzer_output_off = daqc2_outputs.bind_bit(int(buzz_pin))
-            pump_output_off()
-            buzzer_output_off()
-            msg_logger.log(
-                "INFO",
-                (
-                    f"DAQC2 DOUT initialized address={int(daq_address)} "
-                    f"pump_dout={int(pump_pin)} buzz_dout={int(buzz_pin)}"
-                ),
-            )
-        except Exception as e:
-            daqc2_outputs = None
-            try:
-                msg_logger.log("WARN", f"DAQC2 DOUT unavailable or failed to initialize: {e}; pump/buzzer signals will be logged only")
-            except Exception:
-                pass
-    else:
-        msg_logger.log("INFO", "raspi=False; DAQC2 pump/buzzer signals will not be sent (events will be logged only)")
-
     daq_output_lock = threading.Lock()
 
     def _set_daqc2_output(bit: int, active: bool, *, signal_name: str, context: str) -> None:
@@ -900,6 +935,7 @@ def run_task(
                         f"DOUT{int(bit)} during {context}: {e}"
                     ),
                 )
+                raise
 
     def _set_pump_pin(value: int, *, context: str) -> None:
         _set_daqc2_output(pump_pin, bool(value), signal_name="pump", context=context)
@@ -1062,7 +1098,9 @@ def run_task(
         },
         "presentation": {
             "sequential": bool(sequential), "is_memory": bool(is_memory),
-            "isi_s": float(isi), "duration_s": float(duration), "choice_time_s": float(choice_time),
+            "isi_s": list(intervals) if isinstance(isi, list) else intervals[0],
+            "dot_interval_s": dot_interval,
+            "duration_s": float(duration), "choice_time_s": float(choice_time),
             "choice_delay_s": list(delays) if isinstance(choice_delay, list) else delays[0],
             "fixation_size": 0,
             "choice_hitbox_scale": 1.25 if touchscreen else 1.0,
@@ -1085,6 +1123,48 @@ def run_task(
         if value == "" or value is None:
             return ""
         return f"{float(value):.9f}"
+
+    def _write_trial_behavior(*, choice, reward_level, trial_status, outcome_status):
+        chosen_idx = choice["chosen_index"] - 1 if choice is not None else ""
+        chosen_metadata = trial_option_meta[chosen_idx] if chosen_idx != "" else ("", "", "")
+        behavior_row = {
+            "trial_num": trial_num,
+            "pump_pulse_time": pump_pulse_time_seconds,
+            "fixation_window_radius": trial_fixation_radius,
+            "min_center_distance_px": spacing,
+            "choice_delay_s": trial_delay if sequential or is_memory else 0.0,
+            "isi_s": trial_isi.requested_s,
+            "scheduled_isi_s": trial_isi.scheduled_s,
+            "isi_frames": trial_isi.frame_count,
+            "dot_interval_s": trial_dot_interval.requested_s,
+            "scheduled_dot_interval_s": trial_dot_interval.scheduled_s,
+            "dot_interval_frames": trial_dot_interval.frame_count,
+            "initiation_task_time_ns": trial_meta.get("initiation_task_time_ns", ""),
+            "initiation_cue_release_task_time_ns": trial_meta.get("initiation_cue_release_task_time_ns", ""),
+            "trial_status": trial_status,
+            "outcome_status": outcome_status,
+            "choice_made_index": chosen_idx,
+            "choice_made_shape": chosen_metadata[0],
+            "choice_made_color": chosen_metadata[1],
+            "choice_made_lum": chosen_metadata[2],
+            "reward_level": reward_level,
+            "choice_touch_x": _fmt_optional(choice.get("touch_x") if choice is not None else None),
+            "choice_touch_y": _fmt_optional(choice.get("touch_y") if choice is not None else None),
+            "choice_reaction_time": _fmt_optional(choice.get("reaction_time_s") if choice is not None else None),
+            "main_display_transition_count": trial_meta.get("main_display_transition_count", 0),
+            "main_display_transition_misses": trial_meta.get("main_display_transition_misses", 0),
+            "main_display_max_transition_error_s": _fmt_optional(trial_meta.get("main_display_max_transition_error_s", 0)),
+        }
+        for opt_idx, (shape_idx, base_color_idx, lum_idx) in enumerate(trial_option_meta):
+            behavior_row[f"shape_{opt_idx}"] = int(shape_idx)
+            behavior_row[f"color_{opt_idx}"] = int(base_color_idx)
+            behavior_row[f"lum_{opt_idx}"] = int(lum_idx)
+        if references is not None:
+            reference_set = _record_reference()
+            behavior_row["is_catch_trial"] = int(bool(reference_set))
+            behavior_row["reference_set_id"] = reference_set
+        behavior_row.update(option_position_values(positions))
+        behavior_logger.writerow(behavior_row)
 
     try:
         msg_logger.log(
@@ -1125,23 +1205,19 @@ def run_task(
                 task_end_notes = "experimenter_exit"
                 msg_logger.log("WARN", "experimenter_exit_before_trial_start")
                 break
-            if trial_sync_active:
-                payload = buffer_mgr.get_next_trial(timeout=0)
-                deadline = time.perf_counter() + 30.0
-                while payload is None:
-                    if _poll_experimenter_controls():
-                        task_end_notes = "experimenter_exit"
-                        msg_logger.log("WARN", "experimenter_exit_before_trial_start")
-                        break
-                    utils.service_sync_bar(win)
-                    remaining = deadline - time.perf_counter()
-                    if remaining <= 0:
-                        raise RuntimeError("Trial generation worker timed out")
-                    payload = buffer_mgr.get_next_trial(timeout=min(0.01, remaining))
-                if payload is None:
+            payload = buffer_mgr.get_next_trial(timeout=0)
+            deadline = time.perf_counter() + 30.0
+            while payload is None:
+                if _poll_experimenter_controls():
+                    task_end_notes = "experimenter_exit"
+                    msg_logger.log("WARN", "experimenter_exit_before_trial_start")
                     break
-            else:
-                payload = buffer_mgr.get_next_trial()
+                remaining = deadline - time.perf_counter()
+                if remaining <= 0:
+                    raise RuntimeError("Trial generation worker timed out")
+                payload = buffer_mgr.get_next_trial(timeout=min(0.01, remaining))
+            if payload is None:
+                break
             if payload.get("type") == "done":
                 break
             trial_options, trial_option_meta, preloaded = _decode_trial_payload(payload)
@@ -1150,9 +1226,17 @@ def run_task(
             has_reference = references is not None and references.replace_first(
                 trial_options, trial_option_meta, preloaded, reference_images,
             )
+            trial_isi = isi_plans[isi_rng.choice(intervals) if len(intervals) > 1 else intervals[0]]
+            trial_dot_interval = trial_isi if dot_linked_to_isi else dot_plans[
+                dot_rng.choice(dot_intervals) if len(dot_intervals) > 1 else dot_intervals[0]
+            ]
             msg_logger.log(
                 "INFO",
-                f"trial_loaded trial_num={trial_num} trial_option_meta={trial_option_meta}",
+                f"trial_loaded trial_num={trial_num} trial_option_meta={trial_option_meta} "
+                f"isi_s={trial_isi.requested_s:.9f} scheduled_isi_s={trial_isi.scheduled_s:.9f} "
+                f"isi_frames={trial_isi.frame_count} dot_interval_s={trial_dot_interval.requested_s:.9f} "
+                f"scheduled_dot_interval_s={trial_dot_interval.scheduled_s:.9f} "
+                f"dot_interval_frames={trial_dot_interval.frame_count}",
             )
 
             trial_delay = delay_rng.choice(delays) if len(delays) > 1 else delays[0]
@@ -1184,7 +1268,8 @@ def run_task(
                 fix=None,
                 logger=logger,
                 trial_num=trial_num,
-                isi=isi,
+                isi=trial_isi.requested_s,
+                dot_interval=None if dot_linked_to_isi else trial_dot_interval.requested_s,
                 init_dot_color=init_dot_color,
                 bg_rgb_255=bg,
                 onset_cue=onset_stim,
@@ -1217,6 +1302,7 @@ def run_task(
                 elif task_end_notes == "done":
                     task_end_notes = "aborted"
                     msg_logger.log("WARN", f"trial_aborted trial_num={trial_num}")
+                _write_trial_behavior(choice=None, reward_level="", trial_status=task_end_notes, outcome_status="")
                 break
             if trial_sync_active:
                 sync_display.set_intertrial_idle(True)
@@ -1226,9 +1312,7 @@ def run_task(
                 completed_trials += 1
             if experimenter_preview is not None:
                 experimenter_preview.set_trial_progress(trial_num, n_trials, completed_trials=completed_trials)
-            chosen_idx_row = int(chosen_idx_row_1based - 1) if chosen_idx_row_1based is not None else ""
-            chosen_pair_row = trial_options[chosen_idx_row_1based - 1] if chosen_idx_row_1based is not None else None
-            reward_level_row = reward_map.get(chosen_pair_row, "") if chosen_pair_row is not None else ""
+            reward_level_row = ""
             num_pulses = 0
             apply_timeout = 0
 
@@ -1255,20 +1339,32 @@ def run_task(
                 # A pending tone offset must never switch off the timeout buzzer.
                 choice_tone.stop()
                 choice_tone.flush_events(logger)
-            iti_start_ns = run_outcome_interval(
-                trial_num=trial_num, onset_perf_ns=gray_start_ns,
-                onset_requested_perf_ns=trial_meta.get("gray_flip_requested_perf_ns"),
-                num_pulses=num_pulses, apply_timeout=apply_timeout > 0,
-                reward_interval_s=reward_interval_s, timeout_duration_s=timeout_duration_seconds,
-                pump_delay_s=pump_delay_time, pump_pulse_s=pump_pulse_time_seconds,
-                inter_pump_interval_s=inter_pump_interval_seconds, logger=logger,
-                set_pump=lambda value: _set_pump_pin(value, context="task_reward"),
-                set_buzzer=lambda value: _set_buzzer_pin(value, context="timeout"),
-                # Manual rewards wait until automated outputs are off; a nested
-                # manual pulse must not truncate or lengthen the trial's pulse.
-                poll_callback=lambda: _poll_experimenter_controls(allow_manual_reward=False),
-            )
-            reference_set = _record_reference()
+            if choice_info is not None:
+                trial_status = "choice"
+            else:
+                trial_status = next((
+                    reason for reason in ("fixation_broken", "saccade_timeout", "initiation_cue_released")
+                    if trial_meta.get(reason)
+                ), "no_choice")
+            outcome_status = "error"
+            try:
+                iti_start_ns = run_outcome_interval(
+                    trial_num=trial_num, onset_perf_ns=gray_start_ns,
+                    onset_requested_perf_ns=trial_meta.get("gray_flip_requested_perf_ns"),
+                    num_pulses=num_pulses, apply_timeout=apply_timeout > 0,
+                    reward_interval_s=reward_interval_s, timeout_duration_s=timeout_duration_seconds,
+                    pump_delay_s=pump_delay_time, pump_pulse_s=pump_pulse_time_seconds,
+                    inter_pump_interval_s=inter_pump_interval_seconds, logger=logger,
+                    set_pump=lambda value: _set_pump_pin(value, context="task_reward"),
+                    set_buzzer=lambda value: _set_buzzer_pin(value, context="timeout"),
+                    # Manual rewards wait until automated outputs are off; a nested
+                    # manual pulse must not truncate or lengthen the trial's pulse.
+                    poll_callback=lambda: _poll_experimenter_controls(allow_manual_reward=False),
+                )
+                outcome_status = "interrupted" if iti_start_ns is None else "completed"
+            finally:
+                _write_trial_behavior(choice=choice_info, reward_level=reward_level_row,
+                                      trial_status=trial_status, outcome_status=outcome_status)
             if iti_start_ns is None:
                 task_end_notes = "experimenter_exit"
                 msg_logger.log("WARN", f"experimenter_exit_during_outcome_interval trial_num={trial_num}")
@@ -1295,72 +1391,19 @@ def run_task(
                     ),
                 )
 
-            if _poll_experimenter_controls():
-                task_end_notes = "experimenter_exit"
-                msg_logger.log("WARN", f"experimenter_exit_before_behavior_log trial_num={trial_num}")
-                break
-
-            behavior_row: Dict[str, Any] = {
-                "trial_num": trial_num,
-                "pump_pulse_time": pump_pulse_time_seconds,
-                "fixation_window_radius": trial_fixation_radius,
-                "min_center_distance_px": spacing,
-                "choice_delay_s": trial_delay if sequential or is_memory else 0.0,
-                "initiation_task_time_ns": trial_meta.get("initiation_task_time_ns", ""),
-                "initiation_cue_release_task_time_ns": trial_meta.get("initiation_cue_release_task_time_ns", ""),
-                "choice_made_index": chosen_idx_row,
-                "choice_made_color": "",
-                "choice_made_shape": "",
-                "choice_made_lum": "",
-                "reward_level": reward_level_row,
-                "choice_touch_x": _fmt_optional(choice_info.get("touch_x") if choice_info is not None else ""),
-                "choice_touch_y": _fmt_optional(choice_info.get("touch_y") if choice_info is not None else ""),
-                "choice_reaction_time": _fmt_optional(choice_info.get("reaction_time_s") if choice_info is not None else ""),
-            }
-            for opt_idx, (shape_idx, base_color_idx, lum_idx) in enumerate(trial_option_meta):
-                behavior_row[f"shape_{opt_idx}"] = int(shape_idx)
-                behavior_row[f"color_{opt_idx}"] = int(base_color_idx)
-                behavior_row[f"lum_{opt_idx}"] = int(lum_idx)
-            if references is not None:
-                behavior_row["is_catch_trial"] = int(bool(reference_set))
-                behavior_row["reference_set_id"] = reference_set
-
-            if chosen_idx_row_1based is not None:
-                chosen_shape_row, chosen_color_row, chosen_lum_row = trial_option_meta[chosen_idx_row_1based - 1]
-                behavior_row["choice_made_shape"] = int(chosen_shape_row)
-                behavior_row["choice_made_color"] = int(chosen_color_row)
-                behavior_row["choice_made_lum"] = int(chosen_lum_row)
-
-            transition_count = trial_meta.get(
-                "main_display_transition_count",
-                "",
-            )
-            transition_misses = trial_meta.get(
-                "main_display_transition_misses",
-                "",
-            )
-            maximum_transition_error_s = trial_meta.get(
-                "main_display_max_transition_error_s",
-                "",
-            )
-            behavior_row["main_display_transition_count"] = transition_count
-            behavior_row["main_display_transition_misses"] = transition_misses
-            behavior_row["main_display_max_transition_error_s"] = (
-                _fmt_optional(maximum_transition_error_s)
-            )
-            behavior_row.update(option_position_values(positions))
-            behavior_logger.writerow(behavior_row)
             msg_logger.log(
                 "INFO",
                 (
                     f"main_display_timing trial_num={trial_num} "
-                    f"transitions={transition_count} "
-                    f"misses={transition_misses} "
-                    f"max_abs_error_s={maximum_transition_error_s} "
+                    f"transitions={trial_meta.get('main_display_transition_count', '')} "
+                    f"misses={trial_meta.get('main_display_transition_misses', '')} "
+                    f"max_abs_error_s={trial_meta.get('main_display_max_transition_error_s', '')} "
                     "scope=scheduled_visual_transitions"
                 ),
             )
-            if task_end_notes != "done":
+            if _poll_experimenter_controls():
+                task_end_notes = "experimenter_exit"
+                msg_logger.log("WARN", f"experimenter_exit_after_outcome trial_num={trial_num}")
                 break
 
             _flush_between_trials()
@@ -1389,11 +1432,11 @@ def run_task(
                 msg_logger.log("ERROR", f"choice_tone_cleanup_failed: {exc}")
         if dot_fixation_gate is not None:
             dot_fixation_gate.stop()
-        try:
-            _set_pump_pin(0, context="task_cleanup")
-            _set_buzzer_pin(0, context="task_cleanup")
-        except Exception:
-            pass
+        for clear_output in (_set_pump_pin, _set_buzzer_pin):
+            try:
+                clear_output(0, context="task_cleanup")
+            except Exception:
+                pass
         utils.finish_block_sync(win, suppress_errors=True)
         _record_reference()
         _flush_between_trials()
@@ -1435,6 +1478,7 @@ def main():
             *(INITIATION_CONFIG_KEYS if self_initiation else ()),
         ],
         allow_zero_duration=True,
+        allow_isi_list=True,
     )
 
     def _get(name, default=None):
@@ -1469,7 +1513,7 @@ def main():
     duration = float(duration_raw)
     choice_time = float(_get("choice_time", cfg.get("choice_time", 0.75)))
     iti = float(_get("iti", cfg.get("iti", cfg.get("ibi", 1.0))))
-    isi = float(_get("isi", cfg.get("isi", 0.5)))
+    isi = _get("isi", 0.5)
     init_dot_color = tuple(_get("init_dot_color", cfg.get("init_dot_color", None))) if _get("init_dot_color", None) else None
     dot_size = int(_get("dot_size", cfg.get("dot_size", 10)))
     dot_color = tuple(_get("dot_color", cfg.get("dot_color", (155, 155, 155))))
@@ -1535,6 +1579,7 @@ def main():
             choice_delay=_get("choice_delay"),
             iti=iti,
             isi=isi,
+            dot_interval=_get("dot_interval", "isi"),
             wait_for_saccade_on_dot=cfg.get("wait_for_saccade_on_dot", False),
             saccade_wait_timeout_s=cfg.get("saccade_wait_timeout_s", 1.0),
             require_saccade_to_all_options=cfg.get("require_saccade_to_all_options", True),

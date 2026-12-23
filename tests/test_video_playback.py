@@ -35,11 +35,13 @@ from bin.eye_tracking_config import EyeTrackingSettings, load_eye_tracking_setti
 from bin.video_playback import (
     SharedVideoFrameBuffer,
     SharedVideoFrameReader,
+    VideoPlaybackFailure,
     center_crop_bounds,
     parse_frame_rate,
     plan_video_clip,
     plan_video_refresh_cadence,
     probe_video_stream,
+    resolve_video_sources,
     select_random_video_clip,
     upload_rgb_texture,
     validate_hevc_stream,
@@ -75,6 +77,15 @@ class VideoPlaybackTests(unittest.TestCase):
         self.assertEqual(stream["codec_name"], "hevc")
         self.assertEqual(stream["duration"], "12.5")
         self.assertEqual(run.call_args.args[0][0], "/ffprobe")
+
+    def test_video_probe_with_deadline_uses_bounded_subprocess_for_network_path(self):
+        with patch.object(Path, "is_file", side_effect=AssertionError("network stat on task thread")):
+            source, = resolve_video_sources({"example": ["/mnt/data/demo.mp4", 10, 20]})
+        timeout = subprocess.TimeoutExpired("ffprobe", 0.5)
+        with patch("bin.video_playback.run_command_bounded", side_effect=timeout) as run:
+            self.assertEqual(probe_video_stream(source.path, timeout_s=0.5), {})
+        self.assertEqual(run.call_args.args[0][-1], "/mnt/data/demo.mp4")
+        self.assertEqual(run.call_args.kwargs, {"check": True, "timeout_s": 0.5})
 
     def test_texture_upload_resets_client_unpack_state_and_unbinds_pbo(self):
         fake_gl = types.SimpleNamespace(
@@ -785,6 +796,12 @@ class VideoPlaybackTests(unittest.TestCase):
         )
 
     def test_source_boundary_presenter_recovers_one_adjacent_vbl_miss(self):
+        self._exercise_source_boundary_presenter()
+
+    def test_fatal_decoder_error_preserves_realized_frame_and_clear(self):
+        self._exercise_source_boundary_presenter(decoder_failure=True)
+
+    def _exercise_source_boundary_presenter(self, *, decoder_failure=False):
         video_utils = self._load_utils_without_psychopy_runtime()
 
         class FakeClock:
@@ -853,7 +870,7 @@ class VideoPlaybackTests(unittest.TestCase):
             ),
             startup_wait_s=0.0,
             wait_until_ready=Mock(),
-            next_frame=Mock(side_effect=frames),
+            next_frame=Mock(side_effect=([frames[0], RuntimeError("decode failed")] if decoder_failure else frames)),
             close=Mock(),
         )
         stimulus = types.SimpleNamespace(current_frame=None)
@@ -926,7 +943,7 @@ class VideoPlaybackTests(unittest.TestCase):
                 ],
             ),
         ):
-            result = video_utils.play_video_fill_screen(
+            playback_args = dict(
                 win=win,
                 video_path="unused.mp4",
                 logger=event_logger,
@@ -950,6 +967,21 @@ class VideoPlaybackTests(unittest.TestCase):
                 native_target_size=(2, 2),
                 video_onset_callback=onset_callback,
             )
+            if decoder_failure:
+                with self.assertRaisesRegex(VideoPlaybackFailure, "decode failed") as failure:
+                    video_utils.play_video_fill_screen(**playback_args)
+                result = failure.exception.playback_info
+                self.assertTrue(result["aborted"])
+                self.assertEqual(result["frames_presented"], 1)
+                self.assertEqual(result["timing_validation_status"], "FAIL")
+                self.assertEqual(len(result["frame_timing_records"]), 1)
+                self.assertGreater(result["frame_timing_records"][0]["realized_hold_s"], 0)
+                self.assertEqual(
+                    [call.kwargs["event"] for call in event_logger.log_frame_flip.call_args_list],
+                    ["video_clip_start", "video_clip_end"],
+                )
+                return
+            result = video_utils.play_video_fill_screen(**playback_args)
 
         self.assertEqual(frame_stream.next_frame.call_count, 3)
         self.assertEqual(upload_texture.call_count, 4)
@@ -1743,6 +1775,46 @@ class PlayVideoTaskTests(unittest.TestCase):
                 self.assertEqual(rows[0]["reference_clip_name"], "alternate" if selects_reference else "")
                 self.assertEqual(info["num_shown"], expected_shown)
                 self.assertEqual(progress().get("clips_shown", 0), expected_clip_count)
+
+    def test_failed_clip_writes_partial_behavior_and_frame_timing(self):
+        module, utils, _ = self._make_validation_harness(source_rate="24/1", monitor_rate=60)
+        logs = module.SessionLogBundle.return_value
+        frame_logger = Mock()
+        logs.table_loggers = {"video_frame_timing": frame_logger}
+        utils.play_video_fill_screen.side_effect = VideoPlaybackFailure(RuntimeError("decode failed"), {
+            "start_flip_perf_ns": 1_000_000_000,
+            "last_frame_end_perf_ns": 1_050_000_000,
+            "frames_presented": 1,
+            "frame_timing_records": [{
+                "source_frame_index": 0, "source_media_time_s": 0.0, "expected_source_pts_s": 0.0,
+                "source_pts_error_s": 0.0, "flip_requested_perf_ns": 999_000_000,
+                "expected_flip_perf_s": 1.0, "actual_flip_perf_ns": 1_000_000_000, "timing_error_s": 0.0,
+            }],
+        })
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "movie.mp4"
+            path.touch()
+            with self.assertRaisesRegex(VideoPlaybackFailure, "decode failed"):
+                module.run_task(video_files=[path], output_dir=tmp, frame_rate=24,
+                                clip_duration_seconds=2, num_clips=1)
+        row = logs.behavior_logger.writerow.call_args.args[0]
+        self.assertEqual((row["aborted"], row["display_frames"], row["stop_reason"]),
+                         (1, 1, "playback_error:RuntimeError"))
+        self.assertEqual(row["first_frame_task_time_ns"], "1000000000")
+        frame_logger.writerow.assert_called_once()
+
+    def test_video_reports_session_cleanup_failure_after_playback(self):
+        module, utils, _ = self._make_validation_harness(source_rate="24/1", monitor_rate=60)
+        logs = module.SessionLogBundle.return_value
+        logs.close.side_effect = RuntimeError("eye CSV writer did not stop")
+        utils.play_video_fill_screen.return_value = {"video_name": "movie.mp4", "aborted": False}
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "movie.mp4"
+            path.touch()
+            with self.assertRaisesRegex(RuntimeError, "eye CSV writer did not stop"):
+                module.run_task(video_files=[path], output_dir=tmp, frame_rate=24,
+                                clip_duration_seconds=2, num_clips=1)
+        self.assertEqual(logs.behavior_logger.writerow.call_args.args[0]["aborted"], 0)
 
     def test_pulse_edit_updates_next_clip_controller_and_behavior_row(self):
         from bin.pump_control import PumpPulseControl

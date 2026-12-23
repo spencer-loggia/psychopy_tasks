@@ -95,6 +95,7 @@
   "num_afc": 2,
   "choice_time": 2.0,
   "isi": 0.15,
+  "dot_interval": 0.15,
   "choice_delay": [0.15, 0.3, 0.45],
   "fixed_positions": false,
   "sequential": true,

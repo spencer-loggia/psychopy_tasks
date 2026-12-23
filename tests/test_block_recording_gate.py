@@ -45,7 +45,7 @@ class BlockRecordingGateTests(unittest.TestCase):
         recording = Mock()
         recording.wait_until_ready.side_effect = lambda: events.append("video ready")
         recording.stop.side_effect = lambda: events.append("video stopped")
-        self.app.experiment.finish_block.side_effect = lambda _: events.append("block finished")
+        self.app.experiment.finish_block.side_effect = lambda *args, **kwargs: events.append("block finished")
         with patch("interface.touch_interface.record_video", return_value=recording), \
              patch("interface.touch_interface.subprocess.Popen", side_effect=lambda *a, **k: events.append("task started") or Mock()), \
              patch("interface.touch_interface.wait_for_task_process", side_effect=lambda *a, **k: events.append("task/footer completed") or 0):
@@ -64,7 +64,7 @@ class BlockRecordingGateTests(unittest.TestCase):
         popen.assert_not_called()
         recording.stop.assert_called_once_with()
         self.app._restore_interface_after_process.assert_called_once_with()
-        self.app.experiment.finish_block.assert_called_once_with(block)
+        self.app.experiment.finish_block.assert_called_once_with(block, task_status="failed", task_exit_code=None)
 
     def test_disabled_sync_preserves_existing_nonblocking_camera_start(self):
         block = self.block(sync=False)
@@ -83,7 +83,7 @@ class BlockRecordingGateTests(unittest.TestCase):
         recording = Mock()
         recording.wait_until_ready.side_effect = lambda: events.append("ready")
         recording.stop.side_effect = lambda: events.append("video stopped")
-        self.app.experiment.finish_block.side_effect = lambda block: events.append(f"finished {block.block_num}")
+        self.app.experiment.finish_block.side_effect = lambda block, **kwargs: events.append(f"finished {block.block_num}")
 
         def await_footer(*args, **kwargs):
             self.assertTrue(self.app.task_active)

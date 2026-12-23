@@ -67,6 +67,50 @@ class DAQC2DigitalOutputsTests(unittest.TestCase):
         import_module.assert_called_once()
         self.assertEqual(calls, [("set", 1, 0), ("clear", 1, 0)])
 
+    def test_direct_and_bound_writes_reject_explicit_driver_failures(self):
+        for nested in (True, False):
+            with self.subTest(nested_ack=nested):
+                module = types.SimpleNamespace()
+                status = types.SimpleNamespace() if nested else module
+                if nested:
+                    module.CMD = status
+
+                def fail_ack(*args):
+                    status.DataGood = False
+
+                module.setDOUTbit = Mock(side_effect=fail_ack)
+                module.clrDOUTbit = Mock(return_value=-3)
+                with patch("importlib.import_module", return_value=module):
+                    outputs = DAQC2DigitalOutputs(address=2)
+                    with self.assertRaisesRegex(OSError, "did not acknowledge"):
+                        outputs.write(3, True)
+                    status.DataGood = True
+                    turn_on, turn_off = outputs.bind_bit(3)
+                    with self.assertRaisesRegex(OSError, "did not acknowledge"):
+                        turn_on()
+                    with self.assertRaisesRegex(OSError, "DOUT3 command returned -3"):
+                        turn_off()
+
+    def test_periodic_failed_on_write_is_cleared_without_logging_a_reward(self):
+        writes = []
+
+        def write(bit, active):
+            writes.append(active)
+            if active:
+                raise OSError("missing acknowledgment")
+
+        outputs = types.SimpleNamespace(validate_bit=int, write=write)
+        controller = PeriodicDOUTPulseController(
+            outputs, bit=0, interval_s=2, pulse_duration_s=0.1, clock=lambda: 2,
+        )
+        controller._anchor_perf_s = 0
+        controller._run()
+
+        self.assertTrue(controller.failed)
+        self.assertEqual(str(controller.failure), "missing acknowledgment")
+        self.assertEqual(writes, [True, False])
+        self.assertEqual([edge.active for edge in controller.drain_edges()], [False])
+
     def test_rejects_invalid_address_and_bit(self):
         with self.assertRaises(ValueError):
             DAQC2DigitalOutputs(address=8)

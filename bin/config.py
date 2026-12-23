@@ -96,11 +96,23 @@ def choice_delay_values(value):
     return tuple(map(float, values))
 
 
+def isi_values(value, *, field="isi"):
+    """Return a scalar interval or list entries as trial sampling options."""
+    values = value if isinstance(value, list) else [value]
+    if not values or any(
+        isinstance(seconds, bool) or not isinstance(seconds, (int, float))
+        or not math.isfinite(seconds) or seconds < 0 for seconds in values
+    ):
+        raise ValueError(f"{field} must be a finite non-negative number of seconds or a nonempty list of such numbers")
+    return tuple(map(float, values))
+
+
 def validate_config(
     cfg: Dict[str, Any],
     required: Optional[List[str]] = None,
     *,
     allow_zero_duration: bool = False,
+    allow_isi_list: bool = False,
 ) -> Dict[str, Any]:
     """
     Very small validator that ensures required keys exist and some basic checks.
@@ -139,8 +151,12 @@ def validate_config(
             if cfg["duration"] <= 0:
                 raise ValueError("Config 'duration' must be a positive number (seconds)")
     if "isi" in cfg:
-        if not (isinstance(cfg["isi"], int) or isinstance(cfg["isi"], float)) or cfg["isi"] < 0:
+        if allow_isi_list:
+            isi_values(cfg["isi"])
+        elif not (isinstance(cfg["isi"], int) or isinstance(cfg["isi"], float)) or cfg["isi"] < 0:
             raise ValueError("Config 'isi' must be a non-negative number (seconds)")
+    if allow_isi_list and cfg.get("dot_interval", "isi") != "isi":
+        isi_values(cfg["dot_interval"], field="dot_interval")
     if "choice_delay" in cfg:
         choice_delay_values(cfg["choice_delay"])
     # `bg` is task-specific. active_foraging derives background from colors_tsv,

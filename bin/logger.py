@@ -317,6 +317,7 @@ class EventLogger:
         self._clock = session_clock
         self._library = event_library
         self._network_sender = network_sender
+        self._sync_flips_by_time: dict[int, tuple[int, int]] = {}
         self._writer.writerow(EVENT_FIELDS)
 
     def task_time_ns(self, timestamp_perf_s=None, *, timestamp_perf_ns=None) -> int:
@@ -354,6 +355,13 @@ class EventLogger:
                 )
         definition = self._library.ensure(event, event_type=event_type, description=description)
         timestamp_ns = self.task_time_ns(timestamp_perf_s, timestamp_perf_ns=timestamp_perf_ns)
+        if definition.default_type == "frame_flip":
+            if event.strip() == "sync_bar_flip" and sync_transition_num is not None and sync_phase is not None:
+                self._sync_flips_by_time[timestamp_ns] = (sync_transition_num, sync_phase)
+            elif sync_transition_num is None:
+                # The sync presenter writes the bar row before returning from
+                # the same swap. Label task rows with that exact visual time.
+                sync_transition_num, sync_phase = self._sync_flips_by_time.get(timestamp_ns, (None, None))
         requested_ns = (
             None if requested_timestamp_perf_s is None and requested_timestamp_perf_ns is None
             else self.task_time_ns(requested_timestamp_perf_s, timestamp_perf_ns=requested_timestamp_perf_ns)
@@ -690,8 +698,6 @@ class SessionLogBundle:
         if self.network_events is not None and self.network_events.error and not self._network_error_reported:
             self.message_logger.log("WARN", f"network_events_failed error={self.network_events.error}")
             self._network_error_reported = True
-        if self.eye_tracking is not None:
-            self.eye_tracking.check_recording_error()
         if self.live_settings is not None:
             self.live_settings.log_requests(self.message_logger)
         self.event_logger.flush()
@@ -700,6 +706,8 @@ class SessionLogBundle:
             self.behavior_logger.flush()
         for table_logger in self.table_loggers.values():
             table_logger.flush()
+        if self.eye_tracking is not None:
+            self.eye_tracking.check_recording_error()
 
     def close(self) -> None:
         if self._closed:

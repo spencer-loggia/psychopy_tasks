@@ -36,6 +36,7 @@ def load_config(path: str) -> Dict[str, Any]:
     from .sync_bar import SyncBarConfig, validate_sync_pin
     SyncBarConfig.from_mapping(cfg.get("sync_bar"))
     validate_sync_pin(cfg.get("sync_pin"))
+    validate_sync_override(cfg.get("sync_override", False))
     from .eye_tracking_config import resolve_eye_tracking_paths
 
     resolve_eye_tracking_paths(cfg, p.parent)
@@ -45,6 +46,11 @@ def load_config(path: str) -> Dict[str, Any]:
 def _expect_key(cfg: Dict[str, Any], key: str):
     if key not in cfg:
         raise KeyError(f"Missing required config key: '{key}'")
+
+
+def validate_sync_override(value: Any) -> None:
+    if not isinstance(value, bool):
+        raise ValueError("sync_override must be true or false")
 
 
 def resolve_subject_mapped_value(
@@ -108,6 +114,7 @@ def validate_config(
     from .sync_bar import SyncBarConfig, validate_sync_pin
     SyncBarConfig.from_mapping(cfg.get("sync_bar"))
     validate_sync_pin(cfg.get("sync_pin"))
+    validate_sync_override(cfg.get("sync_override", False))
     if required is None:
         required = []
     if "choice_period_idicator_tone" in cfg:

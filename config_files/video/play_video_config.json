@@ -1,12 +1,15 @@
 {
   "config_name": "play_video",
   "video_files": {
-    "monkey_kingdom": "/mnt/data/stim_videos/preproc/monkey_kingdom.mp4"
-},
+    "monkey_kingdom": ["/mnt/data/stim_videos/preproc/monkey_kingdom.mp4", 18, 4580],
+    "forest_gump": ["/mnt/data/stim_videos/preproc/forrestGump_seg1_24fps_530s_ns.mp4", 0, 510],
+    "blue_planet": ["/mnt/data/stim_videos/preproc/blue_planet_2_s5e3.mp4", 0, 3440],
+    "growth": ["/mnt/data/stim_videos/preproc/growth_orig25fps_530s_ns.mp4", 0, 510]
+  },
   "clip_duration_seconds": 80.0,
   "seek_timeout_seconds": 30.0,
   "num_clips": 1,
-  "frame_rate": 24,
+  "frame_rate": "source",
   "output_dir": "./logs",
   "screens": {
     "main": null,
@@ -28,10 +31,13 @@
     "interval_variance_seconds": 0.2
   },
   "reference": {
-    "ref_prob": 0.5,
+    "ref_every": 2,
     "clips": [
-      ["mk_1", "monkey_kingdom", 600],
-      ["mk_2", "monkey_kingdom", 2800]
+      ["mk_1", "monkey_kingdom", 1759],
+      ["mk_2", "monkey_kingdom", 3344],
+      ["bp_1", "blue_planet", 330],
+      ["gr_1", "growth", 60],
+      ["fg_1", "forest_gump", 90]
     ]
   }
 }

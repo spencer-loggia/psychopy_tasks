@@ -245,6 +245,23 @@ class VideoPlaybackTests(unittest.TestCase):
         self.assertEqual(clip.end_s, 7.75)
         self.assertEqual(clip.duration_s, 2.0)
 
+    def test_bounded_clips_align_inward_on_the_source_frame_grid(self):
+        stream = {"duration": 10, "start_time": 1.25}
+        bounds = (0.001, 4.999)
+        for start_frame in (1, 71):
+            rng = Mock()
+            rng.randint.return_value = start_frame
+            clip = select_random_video_clip(stream, 2.01, rng=rng, frame_rate=24, bounds_s=bounds)
+            rng.randint.assert_called_once_with(1, 71)
+            self.assertGreaterEqual(clip.start_s - 1.25, bounds[0])
+            self.assertLessEqual(clip.end_s - 1.25, bounds[1])
+
+        for start in (0.001, 2.999):
+            with self.subTest(start=start), self.assertRaisesRegex(ValueError, "Frame-aligned reference"):
+                plan_video_clip(stream, 2, start_time_s=start, frame_rate=24, bounds_s=bounds)
+        exact = plan_video_clip(stream, 2, start_time_s=2, frame_rate=24, bounds_s=(2, 4))
+        self.assertEqual((exact.start_s, exact.end_s), (3.25, 5.25))
+
     def test_configured_frame_rate_is_authoritative_for_clip_selection(self):
         clip = select_random_video_clip(
             {"duration": "10.0", "avg_frame_rate": "24000/1001"},
@@ -407,18 +424,21 @@ class VideoPlaybackTests(unittest.TestCase):
                 "-f", "lavfi", "-i", "testsrc2=size=320x240:rate=24",
                 "-t", "1", "-c:v", "mpeg4", "-pix_fmt", "yuv420p", str(source),
             ], check=True, capture_output=True, timeout=20)
-            for width, height in ((175, 175), (175, 150), (150, 175), (150, 150), (240, 240)):
-                with self.subTest(size=(width, height)):
+            for width, height, start in (
+                (175, 175, 0.25), (175, 150, 0.25), (150, 175, 0.25), (150, 150, 0.25), (240, 240, 0),
+            ):
+                with self.subTest(size=(width, height), start=start):
                     stream = BufferedVideoFrameStream(
                         video_path=source, source_size=(320, 240), crop_bounds=(40, 0, 280, 240),
-                        output_size=(width, height), clip_start_s=0.25, frame_count=3,
+                        output_size=(width, height), clip_start_s=start, frame_count=3,
                         frame_rate=24, seek_timeout_s=10, memory_budget_bytes=3 * width * height * 3,
                     )
                     try:
                         stream.wait_until_ready()
-                        for _ in range(3):
+                        for index in range(3):
                             frame = stream.next_frame()
                             self.assertIsNotNone(frame)
+                            self.assertAlmostEqual(frame.source_pts_s, start + index / 24)
                             self.assertEqual(frame.rgb.shape, (height, width, 3))
                             self.assertTrue(frame.rgb.flags.c_contiguous)
                             self.assertGreater(int(frame.rgb.max()), 0)
@@ -463,6 +483,7 @@ class VideoPlaybackTests(unittest.TestCase):
             [
                 ("stale", FakeImage(99), 10.5),
                 ("target", FakeImage(10), 10.0),
+                ("repeated_target", FakeImage(10), 10.0),
                 ("next", FakeImage(20), 10.5),
                 ("last", FakeImage(30), 11.0),
             ]
@@ -545,6 +566,7 @@ class VideoPlaybackTests(unittest.TestCase):
                     "seek",
                     "frame:stale",
                     "frame:target",
+                    "frame:repeated_target",
                     "frame:next",
                     "frame:last",
                     "close",
@@ -1475,7 +1497,7 @@ class PlayVideoTaskTests(unittest.TestCase):
                 module, utils, _ = self._make_validation_harness(
                     source_rate="24/1", monitor_rate=60,
                 )
-                module.probe_video_stream.return_value["duration"] = "3000"
+                module.probe_video_stream.return_value["duration"] = "5000"
                 path = Path(tmp) / "clip.mp4"
                 path.touch()
                 cfg.update(asdict(EyeCalibration()))
@@ -1488,7 +1510,13 @@ class PlayVideoTaskTests(unittest.TestCase):
                     "video_name": "clip.mp4", "aborted": False,
                 }
                 files = cfg["video_files"]
-                sources = {name: str(path) for name in files} if isinstance(files, dict) else [str(path)]
+                if isinstance(files, dict):
+                    sources = {name: [str(Path(tmp) / f"{name}.mp4"), *entry[1:]]
+                               for name, entry in files.items()}
+                    for entry in sources.values():
+                        Path(entry[0]).touch()
+                else:
+                    sources = [str(path)]
                 self.assertEqual(module.run_task(
                     video_files=sources, output_dir=tmp, raspi=True,
                     reference=cfg.get("reference"), seed=1,
@@ -1508,9 +1536,11 @@ class PlayVideoTaskTests(unittest.TestCase):
                 self.assertEqual(utils.play_video_fill_screen.call_count, 1)
                 row = module.SessionLogBundle.return_value.behavior_logger.writerow.call_args.args[0]
                 if "reference" in cfg:
-                    starts = {name: start for name, _, start in cfg["reference"]["clips"]}
-                    self.assertEqual(utils.play_video_fill_screen.call_args.kwargs["clip_start_s"],
-                                     starts[row["reference_clip_name"]])
+                    self.assertEqual(row["reference_clip_name"], "")
+                    selected = utils.play_video_fill_screen.call_args.kwargs
+                    _, start, end = sources[selected["video_path"].stem]
+                    self.assertGreaterEqual(selected["clip_start_s"], start)
+                    self.assertLessEqual(selected["clip_start_s"] + selected["clip_duration_s"], end)
                 self.assertEqual(row["pump_pulse_time"], cfg["pump_pulse_time_seconds"])
                 self.assertEqual(float(row["requested_clip_duration_seconds"]), cfg["clip_duration_seconds"])
                 self.assertTrue(outputs.write.call_args_list)
@@ -1521,21 +1551,54 @@ class PlayVideoTaskTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "movie.mp4"
             path.touch()
-            valid = ["opening", "movie", 0]
-            for probability, clips in (
-                (.01, []), (.01, [valid, valid]), (.01, [["a", "missing", 0]]),
-                (.01, [["a", "movie"]]), (.01, [["", "movie", 0]]),
-                (.01, [["a", "movie", -1]]), (.01, [["a", "movie", "5"]]),
-                (.01, [valid, ["past_end", "movie", 59]]), (1.2, [valid]),
+            valid = ["opening", "movie", 10]
+            for interval, clips in (
+                (2, []), (2, [valid, valid]), (2, [["a", "missing", 10]]),
+                (2, [["a", "movie"]]), (2, [["", "movie", 10]]),
+                (2, [["a", "movie", -1]]), (2, [["a", "movie", "10"]]),
+                (2, [valid, ["before_start", "movie", 9]]),
+                (2, [valid, ["past_end", "movie", 39]]),
+                (0, [valid]), (True, [valid]), (1.2, [valid]),
             ):
                 with self.subTest(clips=clips), self.assertRaises(ValueError):
                     module.run_task(
-                        video_files={"movie": str(path)}, output_dir=tmp, num_clips=1, clip_duration_seconds=2,
-                        reference=dict(ref_prob=probability, clips=clips),
+                        video_files={"movie": [str(path), 10, 40]}, output_dir=tmp, num_clips=1,
+                        clip_duration_seconds=2, reference=dict(ref_every=interval, clips=clips),
                     )
             utils.setup_task_window.assert_not_called()
 
-    def test_video_reference_probability_and_named_sources(self):
+    def test_video_source_weights_use_available_seconds_and_clips_stay_in_bounds(self):
+        module, utils, _ = self._make_validation_harness(source_rate="24/1", monitor_rate=60)
+        utils.play_video_fill_screen.return_value = {"video_name": "source.mp4", "aborted": False}
+        with tempfile.TemporaryDirectory() as tmp:
+            bounded, unbounded = Path(tmp) / "bounded.mp4", Path(tmp) / "unbounded.mp4"
+            bounded.touch()
+            unbounded.touch()
+            rng = Mock()
+            rng.choices.side_effect = lambda sources, **kwargs: [sources[rng.choices.call_count - 1]]
+            rng.randint.side_effect = lambda first, last: last
+            with patch.object(module.random, "Random", return_value=rng):
+                module.run_task(video_files=[[bounded, 40, 65], unbounded], output_dir=tmp,
+                                frame_rate=24, clip_duration_seconds=2, num_clips=2)
+
+            self.assertEqual([call.kwargs["weights"] for call in rng.choices.call_args_list], [[20, 60]] * 2)
+            calls = utils.play_video_fill_screen.call_args_list
+            self.assertEqual([call.kwargs["video_path"] for call in calls], [bounded, unbounded])
+            self.assertEqual([call.kwargs["clip_start_s"] for call in calls], [58, 58])
+            self.assertEqual([call.args for call in rng.randint.call_args_list], [(960, 1392), (0, 1392)])
+
+    def test_invalid_video_source_bounds_are_rejected_before_window(self):
+        module, utils, _ = self._make_validation_harness(source_rate="24/1", monitor_rate=60)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "movie.mp4"
+            path.touch()
+            for bounds in ((-1, 5), (5, 5), (0, float("inf")), (0, "5"), (0.001, 2.001), (59, 63)):
+                with self.subTest(bounds=bounds), self.assertRaisesRegex(ValueError, "bounds"):
+                    module.run_task(video_files={"movie": [path, *bounds]}, output_dir=tmp,
+                                    frame_rate=24, clip_duration_seconds=2, num_clips=1)
+        utils.setup_task_window.assert_not_called()
+
+    def test_video_reference_cadence_and_named_sources(self):
         module, utils, messages = self._make_validation_harness(source_rate="24/1", monitor_rate=60)
         module.probe_video_stream.return_value["start_time"] = 1.25
         utils.play_video_fill_screen.return_value = {
@@ -1545,22 +1608,31 @@ class PlayVideoTaskTests(unittest.TestCase):
             sources = {"a": Path(tmp) / "alpha.mp4", "b": Path(tmp) / "beta.mp4"}
             for path in sources.values():
                 path.touch()
+            source_rates = {sources["a"]: 24, sources["b"]: 25}
+            module.probe_video_stream.side_effect = lambda path, **kwargs: dict(
+                module.probe_video_stream.return_value, avg_frame_rate=f"{source_rates[path]}/1",
+            )
             clips = [["first", "a", 2], ["second", "b", 12]]
             with patch.object(module, "select_random_video_clip", wraps=module.select_random_video_clip) as random_clip:
-                module.run_task(video_files=sources, output_dir=tmp, frame_rate=24, seed=1,
-                                clip_duration_seconds=2, num_clips=6, reference=dict(ref_prob=.5, clips=clips))
+                module.run_task(video_files=sources, output_dir=tmp, frame_rate="source", seed=1,
+                                clip_duration_seconds=2, num_clips=6, reference=dict(ref_every=3, clips=clips))
                 self.assertEqual(random_clip.call_count, 4)
             self.assertEqual(module.probe_video_stream.call_count, 2)
             behavior = module.SessionLogBundle.return_value.behavior_logger.writerow.call_args_list
             rows = [call.args[0] for call in behavior]
-            self.assertEqual([row["reference_shown"] for row in rows], [1, 0, 1, 0, 0, 0])
+            self.assertEqual([row["reference_shown"] for row in rows], [0, 0, 1, 0, 0, 1])
             calls = utils.play_video_fill_screen.call_args_list
-            self.assertCountEqual([rows[i]["reference_clip_name"] for i in (0, 2)], ["first", "second"])
-            for i in (0, 2):
+            self.assertCountEqual([rows[i]["reference_clip_name"] for i in (2, 5)], ["first", "second"])
+            for i in (2, 5):
                 name = rows[i]["reference_video_name"]
                 self.assertEqual(calls[i].kwargs["video_path"], sources[name])
                 self.assertEqual(calls[i].kwargs["clip_start_s"], {"a": 3.25, "b": 13.25}[name])
-                self.assertEqual(calls[i].kwargs["video_frame_count"], 48)
+            for call in calls:
+                rate = source_rates[call.kwargs["video_path"]]
+                self.assertEqual(call.kwargs["video_frame_rate"], rate)
+                self.assertEqual(call.kwargs["video_frame_count"], 2 * rate)
+                cadence = call.kwargs["refresh_cadence"]
+                self.assertEqual((cadence.video_frame_rate, cadence.video_frame_count), (rate, 2 * rate))
             self.assertEqual(sum(msg.startswith("reference_clip ") for _, msg in messages), 2)
 
     def test_video_reference_state_tracks_onsets_across_blocks_and_cycles(self):
@@ -1576,8 +1648,8 @@ class PlayVideoTaskTests(unittest.TestCase):
         source.touch()
         config = work / "video.json"
         cfg = dict(config_name="movie", video_files={"movie": str(source)}, seed=10,
-                   frame_rate=24, clip_duration_seconds=2, num_clips=3, raspi=False,
-                   reference=dict(ref_prob=1, clips=[["A", "movie", 1], ["B", "movie", 3]]))
+                   frame_rate="source", clip_duration_seconds=2, num_clips=3, raspi=False,
+                   reference=dict(ref_every=1, clips=[["A", "movie", 1], ["B", "movie", 3]]))
         manager = ExperimentManager(working_dir=work, launch_config_path=work / "launch.json",
                                     launch_config={"initial_state": {}}, subject_name="Yuri", subject_code="Y")
         self.addCleanup(manager.finish)
@@ -1655,6 +1727,22 @@ class PlayVideoTaskTests(unittest.TestCase):
         self.assertEqual(info["start_position"], 1)
         self.assertEqual(progress()["history"], original["history"])
         self.assertEqual(progress()["permutations"], original["permutations"])
+
+        cfg.update(num_clips=1, reference=dict(ref_every=2, clips=[["alternate", "movie", 5]]))
+        for mode, expected_start_count, selects_reference, expected_shown, expected_clip_count in (
+            ("unseen", 0, False, 0, 0),
+            ("error", 0, False, 0, 1),
+            ("unseen", 1, True, 0, 1),
+            ("done", 1, True, 1, 2),
+            ("done", 2, False, 0, 3),
+            ("done", 3, True, 1, 4),
+        ):
+            with self.subTest(mode=mode, start=expected_start_count):
+                info, rows = run(mode)
+                self.assertEqual(info["start_clip_count"], expected_start_count)
+                self.assertEqual(rows[0]["reference_clip_name"], "alternate" if selects_reference else "")
+                self.assertEqual(info["num_shown"], expected_shown)
+                self.assertEqual(progress().get("clips_shown", 0), expected_clip_count)
 
     def test_pulse_edit_updates_next_clip_controller_and_behavior_row(self):
         from bin.pump_control import PumpPulseControl

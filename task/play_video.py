@@ -5,7 +5,7 @@ import random
 import sys
 import time
 from pathlib import Path
-from typing import Mapping, Optional, Sequence, Tuple, Union
+from typing import Mapping, Optional, Sequence, Tuple
 
 from psychopy import event, logging as pylogging
 
@@ -33,14 +33,18 @@ from bin.task_lifecycle import USER_EXIT_CODE
 from bin.video_references import VideoReferenceSchedule, plan_references
 from bin.video_playback import (
     SharedVideoFrameBuffer,
+    VideoSourceSpec,
     center_crop_bounds,
     is_raspberry_pi,
+    parse_video_frame_rate,
     plan_video_clip,
     plan_video_refresh_cadence,
     probe_video_stream,
+    resolve_video_sources,
     select_random_video_clip,
-    resolve_video_files as _resolve_video_files,
     validate_video_source,
+    video_clip_bounds,
+    video_clip_start_frames,
 )
 from bin.screen import (
     ExperimenterPreview,
@@ -65,7 +69,8 @@ def parse_args():
     parser.add_argument("--win_size", type=int, nargs=2, default=None, help="Window size when not fullscreen")
     parser.add_argument("--bg", type=int, nargs=3, default=None, help="Background RGB color")
     parser.add_argument("--refresh_rate", type=float, default=None, help="Override detected display refresh rate (Hz)")
-    parser.add_argument("--frame_rate", type=float, default=None, help="Authoritative video presentation and clip-selection rate (Hz)")
+    parser.add_argument("--frame_rate", type=parse_video_frame_rate, default=None,
+                        help="Required frame rate in Hz, or 'source' to use each video's native rate")
     parser.add_argument("--video_buffer_megabytes", type=float, default=None, help="Maximum shared-memory budget for prepared RGB video chunks")
     parser.add_argument("--ffprobe", default=None, help="Path to ffprobe for codec probing")
     parser.add_argument("--raspi", action="store_true", default=None, help="Enable Raspberry Pi DAQC2 pump behavior")
@@ -82,7 +87,7 @@ def parse_args():
 
 
 def run_task(
-    video_files: Union[Sequence[str], Mapping[str, str]],
+    video_files: Sequence[VideoSourceSpec] | Mapping[str, VideoSourceSpec],
     clip_duration_seconds: Optional[float],
     output_dir: str,
     num_clips: int,
@@ -103,7 +108,7 @@ def run_task(
     pump_pin: int = 0,
     pump_pulse_time_seconds: Optional[float] = None,
     reward_interval: Optional[float] = None,
-    frame_rate: float = 30.0,
+    frame_rate: float | str = 30.0,
     video_buffer_megabytes: float = DEFAULT_BUFFER_BYTES / (1024 * 1024),
     eye_tracking_config=None,
     network_events_config=None,
@@ -122,9 +127,9 @@ def run_task(
     seek_timeout_seconds = float(seek_timeout_seconds)
     if not math.isfinite(seek_timeout_seconds) or seek_timeout_seconds <= 0.0:
         raise ValueError("seek_timeout_seconds must be a positive finite value")
-    frame_rate = float(frame_rate)
-    if not math.isfinite(frame_rate) or frame_rate <= 0.0:
-        raise ValueError("frame_rate must be a positive finite value")
+    frame_rate = parse_video_frame_rate(frame_rate)
+    required_frame_rate = None if frame_rate == "source" else frame_rate
+    frame_rate_setting = "source" if required_frame_rate is None else f"{required_frame_rate:.6f}"
     video_buffer_megabytes = float(video_buffer_megabytes)
     if (
         not math.isfinite(video_buffer_megabytes)
@@ -145,18 +150,34 @@ def run_task(
         video_files=video_files, reference=reference, reference_info=reference_info,
         clip_duration_seconds=clip_duration_seconds, frame_rate=frame_rate, seed=seed,
     ), None, Path.cwd())
-    resolved_video_files = _resolve_video_files(video_files)
+    video_sources = resolve_video_sources(video_files)
+    resolved_video_files = [source.path for source in video_sources]
 
     video_streams = {}
+    source_rates = {}
     for video_path in dict.fromkeys(resolved_video_files):
         stream = probe_video_stream(video_path, ffprobe_bin=ffprobe_bin)
         if not stream:
             raise RuntimeError(f"Could not probe video stream: {video_path}")
-        validate_video_source(
+        source_rates[video_path] = validate_video_source(
             video_path, stream, clip_duration_seconds=clip_duration_seconds,
-            frame_rate=frame_rate, require_pi5_compatible=bool(raspi),
+            frame_rate=required_frame_rate, require_pi5_compatible=bool(raspi),
         )
         video_streams[video_path] = stream
+
+    clip_frame_counts = {
+        rate: plan_frame_duration(clip_duration_seconds, rate, minimum_frames=1).frame_count
+        for rate in dict.fromkeys(source_rates.values())
+    }
+    source_weights = []
+    for source in video_sources:
+        bounds = video_clip_bounds(video_streams[source.path], source.bounds_s)
+        source_rate = source_rates[source.path]
+        try:
+            video_clip_start_frames(bounds, clip_frame_counts[source_rate], source_rate)
+        except ValueError as exc:
+            raise ValueError(f"Invalid clip range for {source.path}: {exc}") from exc
+        source_weights.append(bounds[1] - bounds[0])
 
     # Validate every fixed start before opening the subject display, including
     # clips which might not be drawn during this particular block.
@@ -164,17 +185,17 @@ def run_task(
     reference_clips = {}
     if reference_info:
         references = VideoReferenceSchedule(reference_info)
-        named_sources = dict(zip(video_files, resolved_video_files))
+        named_sources = dict(zip(video_files, video_sources))
         for row in reference_info["permutation"]:
-            path = named_sources[row["video_name"]]
+            source = named_sources[row["video_name"]]
             try:
                 clip = plan_video_clip(
-                    video_streams[path], clip_duration_seconds,
-                    start_time_s=row["start_time"], frame_rate=frame_rate,
+                    video_streams[source.path], clip_duration_seconds,
+                    start_time_s=row["start_time"], frame_rate=source_rates[source.path], bounds_s=source.bounds_s,
                 )
             except ValueError as exc:
-                raise ValueError(f"Invalid reference clip {row['clip_name']!r} in {path}: {exc}") from exc
-            reference_clips[row["clip_name"]] = path, clip
+                raise ValueError(f"Invalid reference clip {row['clip_name']!r} in {source.path}: {exc}") from exc
+            reference_clips[row["clip_name"]] = source.path, clip
 
     win = None
     experimenter_preview = None
@@ -656,6 +677,7 @@ def run_task(
                     f"size={stream.get('width')}x{stream.get('height')} "
                     f"avg_frame_rate={stream.get('avg_frame_rate')} "
                     f"r_frame_rate={stream.get('r_frame_rate')} "
+                    f"playback_frame_rate={source_rates[video_path]:.6f} "
                     f"field_order={stream.get('field_order', 'unknown')} "
                     f"has_b_frames={stream.get('has_b_frames', 'unknown')} "
                     f"start_time={stream.get('start_time')} "
@@ -669,7 +691,7 @@ def run_task(
                 f"probed_once=1 n_video_paths={len(resolved_video_files)} "
                 f"n_unique_videos={len(video_streams)} clip_duration_s={clip_duration_seconds:.6f} "
                 f"num_clips={num_clips} "
-                f"configured_video_fps={frame_rate:.6f} "
+                f"configured_video_fps={frame_rate_setting} "
                 f"video_buffer_megabytes={video_buffer_megabytes:.3f} "
                 f"minimum_runtime_crop_fraction="
                 f"{minimum_runtime_crop_fraction:.6f} "
@@ -714,49 +736,40 @@ def run_task(
             msg_logger=msg_logger,
             context="play_video",
         )
-        cadence_frame_count = plan_frame_duration(
-            clip_duration_seconds,
-            frame_rate,
-            minimum_frames=1,
-        ).frame_count
-        try:
-            refresh_cadence = plan_video_refresh_cadence(
-                cadence_frame_count,
-                frame_rate,
-                fps,
-            )
-        except ValueError as exc:
+        refresh_cadences = {}
+        for rate, frame_count in clip_frame_counts.items():
+            try:
+                cadence = plan_video_refresh_cadence(frame_count, rate, fps)
+            except ValueError as exc:
+                msg_logger.log(
+                    "ERROR",
+                    f"video_monitor_cadence_unusable "
+                    f"configured_video_fps={rate:.6f} "
+                    f"monitor_fps={fps:.6f} error={exc}",
+                )
+                raise
+            refresh_cadences[rate] = cadence
+            effective_video_fps = frame_count / cadence.scheduled_display_duration_s
+            cadence_error_hz = effective_video_fps - rate
             msg_logger.log(
-                "ERROR",
-                f"video_monitor_cadence_unusable "
-                f"configured_video_fps={frame_rate:.6f} "
-                f"monitor_fps={fps:.6f} error={exc}",
+                "INFO",
+                (
+                    f"video_cadence configured_video_fps={rate:.6f} "
+                    f"monitor_fps={fps:.6f} nominal_refreshes_per_video_frame="
+                    f"{cadence.nominal_refreshes_per_video_frame:.9f} "
+                    f"refresh_hold_histogram="
+                    f"{dict(cadence.refresh_count_histogram)} "
+                    f"total_refreshes={cadence.total_refreshes} "
+                    f"maximum_phase_error_s="
+                    f"{cadence.maximum_absolute_phase_error_s:.9f} "
+                    f"final_phase_error_s="
+                    f"{cadence.final_phase_error_s:.9f} "
+                    f"effective_video_fps={effective_video_fps:.9f} "
+                    f"cadence_error_hz={cadence_error_hz:.9f} "
+                    "schedule=absolute_source_time_nearest_vbl "
+                    "source_frames=never_skip"
+                ),
             )
-            raise
-        effective_video_fps = (
-            cadence_frame_count
-            / refresh_cadence.scheduled_display_duration_s
-        )
-        cadence_error_hz = effective_video_fps - frame_rate
-        msg_logger.log(
-            "INFO",
-            (
-                f"video_cadence configured_video_fps={frame_rate:.6f} "
-                f"monitor_fps={fps:.6f} nominal_refreshes_per_video_frame="
-                f"{refresh_cadence.nominal_refreshes_per_video_frame:.9f} "
-                f"refresh_hold_histogram="
-                f"{dict(refresh_cadence.refresh_count_histogram)} "
-                f"total_refreshes={refresh_cadence.total_refreshes} "
-                f"maximum_phase_error_s="
-                f"{refresh_cadence.maximum_absolute_phase_error_s:.9f} "
-                f"final_phase_error_s="
-                f"{refresh_cadence.final_phase_error_s:.9f} "
-                f"effective_video_fps={effective_video_fps:.9f} "
-                f"cadence_error_hz={cadence_error_hz:.9f} "
-                "schedule=absolute_source_time_nearest_vbl "
-                "source_frames=never_skip"
-            ),
-        )
         if experimenter_screen is not None:
             frame_publisher = SharedVideoFrameBuffer(maximum_frame_bytes)
             experimenter_preview = ExperimenterPreview(
@@ -851,7 +864,7 @@ def run_task(
 
         msg_logger.log(
             "INFO",
-            f"task_ready monitor_fps={fps:.6f} video_fps={frame_rate:.6f} n_video_paths={len(resolved_video_files)} clip_duration_s={clip_duration_seconds:.6f} num_clips={num_clips}",
+            f"task_ready monitor_fps={fps:.6f} video_fps={frame_rate_setting} n_video_paths={len(resolved_video_files)} clip_duration_s={clip_duration_seconds:.6f} num_clips={num_clips}",
         )
 
         try:
@@ -886,11 +899,11 @@ def run_task(
             publish_timing()
             return True
 
-        def _reference_onset(perf_s):
+        def _clip_onset(perf_s):
             # Retain the first flip even if the decoder later fails. Defer
-            # reference logging and shuffle advancement until playback stops.
-            nonlocal reference_onset_s
-            reference_onset_s = perf_s
+            # cadence logging and shuffle advancement until playback stops.
+            nonlocal clip_onset_s
+            clip_onset_s = perf_s
             if experimenter_preview is not None:
                 experimenter_preview.mark_video_started(perf_s)
 
@@ -909,16 +922,17 @@ def run_task(
                 msg_logger.log("WARN", "experimenter_exit_before_video")
                 break
             reference_row = references.choose() if references else None
-            reference_onset_s = None
+            clip_onset_s = None
             reference_shown = False
             playback_info = None
             if reference_row:
                 chosen_video, selected_clip = reference_clips[reference_row["clip_name"]]
             else:
-                chosen_video = selection_rng.choice(resolved_video_files)
+                source = selection_rng.choices(video_sources, weights=source_weights, k=1)[0]
+                chosen_video = source.path
                 selected_clip = select_random_video_clip(
                     video_streams[chosen_video], clip_duration_seconds,
-                    rng=selection_rng, frame_rate=frame_rate,
+                    rng=selection_rng, frame_rate=source_rates[chosen_video], bounds_s=source.bounds_s,
                 )
             chosen_stream = video_streams[chosen_video]
             if experimenter_preview is not None and frame_publisher is not None:
@@ -967,12 +981,12 @@ def run_task(
                         video_frame_rate=selected_clip.frame_rate,
                         video_frame_count=selected_clip.frame_count,
                         display_refresh_rate=fps,
-                        refresh_cadence=refresh_cadence,
+                        refresh_cadence=refresh_cadences[selected_clip.frame_rate],
                         video_buffer_bytes=video_buffer_bytes,
                         seek_timeout_s=seek_timeout_seconds,
                         decoder_ready_callback=_pin_main_for_playback,
                         video_onset_callback=(
-                            _reference_onset if reference_row else
+                            _clip_onset if references else
                             experimenter_preview.mark_video_started
                             if experimenter_preview is not None
                             else None
@@ -983,13 +997,13 @@ def run_task(
                 finally:
                     # Keep future children off the reserved presentation core.
                     _stage_main_for_decoder()
-                    if reference_row:
+                    if references:
                         playback = playback_info or {}
                         onset_ns = playback.get("start_flip_perf_ns")
-                        if onset_ns is None and reference_onset_s is not None:
-                            onset_ns = round(reference_onset_s * 1e9)
-                        reference_shown = onset_ns is not None or (playback.get("frames_presented") or 0) > 0
-                        if reference_shown:
+                        if onset_ns is None and clip_onset_s is not None:
+                            onset_ns = round(clip_onset_s * 1e9)
+                        if onset_ns is not None or (playback.get("frames_presented") or 0) > 0:
+                            reference_shown = reference_row is not None
                             references.record_reveal(
                                 trial_num=played_videos + 1, onset_ns=onset_ns,
                                 selected_clip=selected_clip, message_logger=msg_logger,
@@ -1142,7 +1156,7 @@ def main():
             win_size=tuple(_get("win_size", cfg.get("win_size", None))) if _get("win_size", None) else None,
             bg=tuple(_get("bg", cfg.get("bg", (0, 0, 0)))),
             refresh_rate=_get("refresh_rate", cfg.get("refresh_rate", cfg.get("refrech_rate", None))),
-            frame_rate=float(_get("frame_rate", cfg.get("frame_rate", 30.0))),
+            frame_rate=_get("frame_rate", 30.0),
             video_buffer_megabytes=float(
                 _get(
                     "video_buffer_megabytes",

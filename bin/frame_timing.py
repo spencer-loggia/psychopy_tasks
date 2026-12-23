@@ -139,7 +139,8 @@ def arm_flip_timestamp(win: Any) -> dict:
     return capture
 
 
-def flip_with_timestamps(win: Any) -> FlipTimestamps:
+def flip_with_timestamps(win: Any, *, sync_event: str | None = None,
+                         sync_phase: int | None = None) -> FlipTimestamps:
     """Request a flip and capture submission and realized swap timestamps.
 
     PsychoPy's ``callOnFlip`` is used when available so ``actual_perf_ns`` is
@@ -148,6 +149,10 @@ def flip_with_timestamps(win: Any) -> FlipTimestamps:
 
     flip_capture = arm_flip_timestamp(win)
     win._neuro_tasks_flip_capture = None
+    if sync_event is not None or sync_phase is not None:
+        sync_display = getattr(win, "_neuro_tasks_sync_display", None)
+        if sync_display is not None:
+            sync_display.request_task_transition(sync_event, phase=sync_phase)
     requested_perf_ns = time.perf_counter_ns()
     psychopy_s = win.flip()
     flip_return_perf_ns = time.perf_counter_ns()
@@ -194,11 +199,14 @@ def wait_until(
     poll_callback: Optional[Callable[[], bool]] = None,
     poll_interval_s: float = 0.002,
     wait_fn: Optional[Callable[[float], None]] = None,
+    protect_deadline: bool = True,
 ) -> bool:
     """Wait efficiently until a monotonic deadline.
 
     ``poll_callback`` is run while waiting and may cancel by returning true.
     The return value is false only when cancellation was requested.
+    A polling wake-up may leave its own deadline unprotected while preserving
+    any enclosing display deadline.
     """
 
     deadline = float(deadline_perf_s)
@@ -211,9 +219,10 @@ def wait_until(
 
     global _wait_deadline_perf_s
     previous_deadline = _wait_deadline_perf_s
-    _wait_deadline_perf_s = (
-        deadline if previous_deadline is None else min(deadline, previous_deadline)
-    )
+    if protect_deadline:
+        _wait_deadline_perf_s = (
+            deadline if previous_deadline is None else min(deadline, previous_deadline)
+        )
     try:
         while True:
             if poll_callback is not None and poll_callback():
@@ -309,6 +318,8 @@ class FrameTransitionScheduler:
         poll_callback: Optional[Callable[[], bool]] = None,
         poll_interval_s: float = 0.002,
         before_flip_callback: Optional[Callable[[], None]] = None,
+        sync_event: str | None = None,
+        sync_phase: int | None = None,
     ) -> Optional[FlipTimestamps]:
         """Present the already-drawn back buffer at the target refresh.
 
@@ -324,6 +335,6 @@ class FrameTransitionScheduler:
             return None
         if before_flip_callback is not None:
             before_flip_callback()
-        timing = flip_with_timestamps(win)
+        timing = flip_with_timestamps(win, sync_event=sync_event, sync_phase=sync_phase)
         self.record(target_perf_s, timing.actual_perf_s)
         return timing

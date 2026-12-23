@@ -44,10 +44,15 @@ class RSVPSequence:
         self.onset_ready = onset_ready
         self.fixation_gate = fixation_gate
         self.preview = show_preview
+        self.sync_display = None
         self.scheduler = FrameTransitionScheduler(1 / fps)
         self.trial_num = 0
         self.completed_trials = 0
         self.current_trial = None
+
+    def set_sync_idle(self, enabled):
+        if self.sync_display is not None:
+            self.sync_display.set_intertrial_idle(enabled)
 
     def flip(self, event, *, item=None, target=None, requested_duration=None,
              before_flip=None, trial_num=None):
@@ -56,20 +61,30 @@ class RSVPSequence:
             target, self.scheduler.frame_duration_s, poll_callback=self.poll,
         ):
             return None
-        if item is not None and self.onset_ready is not None:
-            if self.poll():
+        sync_display = self.sync_display
+        if item is not None:
+            if self.onset_ready is not None and self.poll():
                 return None
-            while not self.onset_ready():
-                # Keep grey on screen through a blink. The next stimulus
-                # starts a new schedule when gaze returns; this deliberate
-                # delay is not a missed display deadline.
+            interrupted = False
+
+            def poll_onset():
+                nonlocal interrupted
+                interrupted = self.poll()
+                return interrupted or (sync_display is not None and self.onset_ready())
+
+            while self.onset_ready is not None and not self.onset_ready():
+                # A blink beyond the scheduled grey interval is idle. The
+                # next stimulus gets a fresh schedule when gaze returns.
                 target = None
-                if not wait_until(time.perf_counter() + AFC_INPUT_POLL_INTERVAL_S,
-                                  poll_callback=self.poll):
+                self.set_sync_idle(True)
+                wait_until(time.perf_counter() + AFC_INPUT_POLL_INTERVAL_S,
+                           poll_callback=poll_onset, protect_deadline=sync_display is None)
+                if interrupted:
                     return None
+            self.set_sync_idle(False)
         if before_flip is not None:
             before_flip()
-        timing = flip_with_timestamps(self.win)
+        timing = flip_with_timestamps(self.win, sync_event=event if sync_display is not None else None)
         if target is not None:
             self.scheduler.record(target, timing.actual_perf_s)
         if timing is not None:

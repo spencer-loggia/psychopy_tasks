@@ -17,6 +17,7 @@ from unittest.mock import Mock, patch
 import bin
 import numpy as np
 
+from bin import frame_timing
 from bin.afc_stimuli import generate_sampled_trial, load_afc_stimulus_space
 from bin.daqc2_outputs import DOUTPulseEdge, TriggeredDOUTPulseController
 from bin.dot_fixation import DotFixationGate, FIXATION_BLINK, FIXATION_UNAVAILABLE
@@ -26,6 +27,8 @@ from bin.fixation_reward import SustainedFixationReward
 from bin.logger import SessionLogBundle
 from bin.live_settings import reward_settings
 from bin.screen import ScreenGeometry
+from bin.sync_bar import SyncBar, SyncBarConfig
+from bin.sync_display import SyncDisplay
 from task.rsvp_timing import BEHAVIOR_FIELDS, RSVPSequence
 from tests.test_active_foraging_fixation import Display, Stimulus
 from tests.test_active_foraging_timing import FakeClock
@@ -546,6 +549,22 @@ class SamplingTests(unittest.TestCase):
                 observed.add(tuple(first['trial_option_meta'][0]))
         self.assertEqual(observed, {(s,c,l) for s in range(2) for c in range(2) for l in range(2)})
 
+    def test_luminance_weights_apply_independently_to_each_option(self):
+        cfg = dict(
+            base_pairs=[(0, 0), (0, 1)], shape_ids=[10],
+            color_id_matrix=[[100, 101], [102, 103], [104, 105], [106, 107]],
+            flat_probs=[0.5, 0.5], num_afc=2, n_lum_levels=4, n_trials=0,
+            use_luminance_levels=(3, 1, 2), luminance_level_dist=[0.1, 0.2, 0, 0.7000000001],
+            image_size=(2, 2), bg=(0, 0, 0), total_nonzero=2, shapes={'10': 'a.svg'},
+            colors={str(i): (1, 2, 3) for i in range(100, 108)}, seed=7,
+        )
+        with patch('bin.afc_stimuli.render_afc_stimulus', return_value=np.zeros((2, 2, 3))):
+            trials = [generate_sampled_trial(i, cfg)['trial_option_meta'] for i in range(1, 501)]
+        levels = np.array(trials)[:, :, 2]
+        self.assertEqual(set(levels.flat), {1, 3})
+        self.assertTrue(np.any(levels[:, 0] != levels[:, 1]))
+        np.testing.assert_allclose((levels == 1).mean(axis=0), [2 / 9, 2 / 9], atol=0.05)
+
 
 def load_rsvp():
     psychopy = types.ModuleType('psychopy')
@@ -563,13 +582,62 @@ def load_rsvp():
     return module
 
 
+class SyncClockDisplay(Display):
+    """Fake refresh clock with PsychoPy-style queues for the real sync wrapper."""
+
+    def __init__(self, clock):
+        super().__init__(clock)
+        self._toCall = []
+
+    def callOnFlip(self, callback, *args, **kwargs):
+        self._toCall.append(dict(function=callback, args=args, kwargs=kwargs))
+
+    def flip(self):
+        self.callbacks.extend((call["function"], call["args"], call["kwargs"]) for call in self._toCall)
+        self._toCall.clear()
+        return super().flip()
+
+
+class SyncSceneBuffer:
+    def __init__(self, win):
+        self.win = win
+
+    def save_and_show_front(self):
+        self.pending = self.win.pending_images[:]
+        self.win.pending_images[:] = self.win.scenes[-1] if self.win.scenes else ()
+
+    def restore(self):
+        self.win.pending_images[:] = self.pending
+
+    def close(self):
+        pass
+
+
 class RSVPTaskTests(unittest.TestCase):
     def exercise(self, *, interruption=None, network=False, eye_tracking_enabled=True, config_updates=None,
                  with_preview=False, live_edits=None, edit_phase="stimulus", manual_source=None,
                  gaze_delay_s=None, gaze_break_phase=None, gaze_position=(0, 0), gaze_blinks=()):
         task = load_rsvp()
         clock = FakeClock()
-        win = Display(clock)
+        win = SyncClockDisplay(clock)
+        def configure_sync(win, config, *, event_logger, msg_logger, frame_duration_s, event_driven, **_):
+            settings = SyncBarConfig.from_mapping(config, sync_pin=None)
+            if not settings.enabled:
+                return None
+            bar = SyncBar(win, settings, event_logger=event_logger, message_logger=msg_logger,
+                          rect_factory=lambda *args, **kwargs: Mock())
+            display = SyncDisplay(win, bar, frame_duration_s, event_driven=event_driven,
+                                  scene_buffer=SyncSceneBuffer(win))
+            # Header/footer codewords have their own tests. Model a completed
+            # header here so changes in task phase are directly observable.
+            bar.start()
+            display.last_flip_perf_s = clock.seconds()
+            win._neuro_tasks_sync_display = display
+            frame_timing.set_background_presenter(display)
+            self.addCleanup(display.close)
+            task.utils.finish_block_sync.side_effect = lambda *args, **kwargs: display.close()
+            return display
+        task.utils.configure_sync_bar.side_effect = configure_sync
         task.utils.setup_task_window.return_value = (
             win, ScreenGeometry(0,0,0,800,600,rotation='normal'),
             ScreenGeometry(1,800,0,800,600) if with_preview else None,
@@ -589,6 +657,12 @@ class RSVPTaskTests(unittest.TestCase):
             task.event.getKeys = lambda keyList: ['r'] if 'r' in keyList and manual_request() else []
         elif manual_source == 'button':
             preview.consume_manual_reward_request.side_effect = manual_request
+        if interruption == "exit":
+            def escape_during_image(keyList):
+                if "escape" in keyList and win.scenes and win.scenes[-1] and clock.ns > win.flips[-1] + 20_000_000:
+                    return ["escape"]
+                return []
+            task.event.getKeys = escape_during_image
         task.ExperimenterPreview = Mock(return_value=preview)
         task.utils.resolve_frame_rate.return_value = (60, 1/60)
         task.utils.make_image_stim_from_array.side_effect = lambda *a, **kw: Stimulus(win, is_image=True, **kw)
@@ -716,8 +790,10 @@ class RSVPTaskTests(unittest.TestCase):
                 kwargs.pop(key)
             with patch.dict(sys.modules, {'zmq': fake_network}):
                 return real_logs(**kwargs)
+        color_ids = range(2, 2 + cfg['n_lum_levels'])
         space = types.SimpleNamespace(native_svg_mode=False, shapes={1:Path('shape')}, n_colors=1,
-            color_id_matrix=np.array([[2]]), n_lum_levels=1, bg=(128,128,128), colors={2:(10,20,30)})
+            color_id_matrix=np.array([[cid] for cid in color_ids]), n_lum_levels=len(color_ids),
+            bg=(128,128,128), colors={cid:(10,20,30) for cid in color_ids})
         with tempfile.TemporaryDirectory() as directory, \
              patch('time.perf_counter', side_effect=clock.seconds), \
              patch('time.perf_counter_ns', side_effect=lambda: clock.ns), \
@@ -759,7 +835,8 @@ class RSVPTaskTests(unittest.TestCase):
             pump.drain_edges.side_effect = drain_edges
             pump.cancel.side_effect = cancel_pulse
             pump.stop.side_effect = cancel_pulse
-            self.assertEqual(task.run_task(cfg,screen_config={}), 'done')
+            expected_status = "experimenter_exit" if interruption == "exit" else "done"
+            self.assertEqual(task.run_task(cfg,screen_config={}), expected_status)
             def read_log(name):
                 with next(Path(directory).rglob(name)).open() as stream:
                     return list(csv.DictReader(stream, delimiter='\t'))
@@ -777,6 +854,98 @@ class RSVPTaskTests(unittest.TestCase):
                 gate_factory.assert_not_called()
                 self.assertEqual(gate.mock_calls, [])
         return rows, events, starts, generated, pump, win
+
+    def assert_sync_matches_exposure_flips(self, events):
+        visual = [e for e in events if e["event"] in ("option_1_on", "option_1_off")]
+        sync = [e for e in events if e["event"] == "sync_bar_flip"]
+        phases = {int(e["task_time_ns"]): e["sync_phase"] for e in sync}
+        self.assertEqual(len(phases), len(sync))
+        self.assertEqual(list(phases.values()), ["1", "0"] * (len(sync) // 2) + ["1"] * (len(sync) % 2))
+        self.assertEqual(len(visual) % 2, 0)
+        for onset, offset in zip(visual[::2], visual[1::2]):
+            start, end = int(onset["task_time_ns"]), int(offset["task_time_ns"])
+            self.assertEqual(onset["event"], "option_1_on")
+            self.assertEqual(offset["event"], "option_1_off")
+            self.assertEqual(onset["trial_num"], offset["trial_num"])
+            self.assertEqual([t for t in phases if start <= t <= end], [start, end])
+        return visual, sync
+
+    def test_event_driven_sync_inverts_high_idle_on_first_image_without_reset(self):
+        rows, events, _, _, _, win = self.exercise(gaze_delay_s=0.02, config_updates={
+            "sync_override": True, "fixation_criteria_s": 0.72,
+            # Both active intervals exceed the random edge interval.
+            "duration": 0.65, "iti": 0.65,
+            "sync_bar": {"enabled": True, "interval_mean_seconds": 0.5, "interval_variance_seconds": 0},
+        })
+        visual, sync = self.assert_sync_matches_exposure_flips(events)
+        first = int(visual[0]["task_time_ns"])
+        idle = [e for e in sync if int(e["task_time_ns"]) < first]
+        self.assertEqual([e["sync_phase"] for e in idle], ["1"])
+        self.assertEqual([e["sync_phase"] for e in sync[1:]], ["0", "1"] * len(rows))
+        accepted = next(int(e["task_time_ns"]) for e in events if e["event"] == "fixation_accepted")
+        self.assertGreaterEqual(first, accepted)
+        self.assertLessEqual(first - accepted, 1e9 / 60 + 1)
+        self.assertEqual(len(win.flips), 1 + len(sync))  # Dot, idle edge, and image flips.
+        self.assertFalse(any(int(r["main_display_transition_misses"]) for r in rows))
+
+    def test_event_driven_sync_marks_touch_clear_and_services_timeout(self):
+        rows, events, _, _, _, _ = self.exercise(
+            interruption="touch", eye_tracking_enabled=False, config_updates={
+                "sync_override": True, "timeout_duration_seconds": 0.8,
+                "sync_bar": {"enabled": True, "interval_mean_seconds": 0.5, "interval_variance_seconds": 0},
+            },
+        )
+        visual, sync = self.assert_sync_matches_exposure_flips(events)
+        cleared = int(visual[1]["task_time_ns"])
+        resumed = int(visual[2]["task_time_ns"])
+        self.assertEqual(rows[0]["outcome"], "touch")
+        self.assertLess(cleared - int(visual[0]["task_time_ns"]), 100_000_000)
+        self.assertEqual([e["sync_phase"] for e in sync if cleared < int(e["task_time_ns"]) < resumed],
+                         ["1"])
+        self.assertGreaterEqual(resumed - cleared, 800_000_000)
+        self.assertLessEqual(resumed - cleared, 835_000_000)
+
+    def test_event_driven_sync_can_resume_from_an_extended_blink_gap(self):
+        rows, events, starts, _, _, _ = self.exercise(
+            gaze_delay_s=0.02, gaze_blinks=((0.15, 0.52),), config_updates={
+                "sync_override": True, "fixation_blink_tolerance_s": 0.5,
+                "sync_bar": {"enabled": True, "interval_mean_seconds": 0.25, "interval_variance_seconds": 0},
+            },
+        )
+        visual, sync = self.assert_sync_matches_exposure_flips(events)
+        cleared = int(visual[1]["task_time_ns"])
+        resumed = int(visual[2]["task_time_ns"])
+        self.assertEqual([e["sync_phase"] for e in sync if cleared < int(e["task_time_ns"]) < resumed],
+                         ["1"])
+        self.assertGreaterEqual(resumed - int(visual[0]["task_time_ns"]), 540_000_000)
+        self.assertEqual(len(starts), 1)
+        self.assertEqual([row["completed"] for row in rows], ["1"] * 3)
+        self.assertFalse(any(int(r["main_display_transition_misses"]) for r in rows))
+
+    def test_event_driven_sync_clears_visible_image_on_experimenter_exit(self):
+        rows, events, _, _, _, _ = self.exercise(
+            interruption="exit", eye_tracking_enabled=False, config_updates={
+                "sync_override": True, "sync_bar": {"enabled": True},
+            },
+        )
+        visual, sync = self.assert_sync_matches_exposure_flips(events)
+        self.assertEqual([row["outcome"] for row in rows], ["experimenter_exit"])
+        self.assertEqual(len(sync), 2)
+        self.assertLess(int(visual[1]["task_time_ns"]) - int(visual[0]["task_time_ns"]), 100_000_000)
+
+    def test_sync_override_is_opt_in_and_requires_enabled_sync(self):
+        for cfg in (
+            {"sync_bar": {"enabled": True, "interval_mean_seconds": 1, "interval_variance_seconds": 0}},
+            {"sync_bar": {"enabled": False}, "sync_override": True},
+        ):
+            with self.subTest(cfg=cfg):
+                rows, events, _, _, _, win = self.exercise(
+                    eye_tracking_enabled=False, config_updates={**cfg, "n": 1},
+                )
+                self.assertEqual(len(rows), 1)
+                self.assertFalse(any(e["event"] == "sync_bar_flip" for e in events))
+                self.assertTrue(win.scenes[0])
+                self.assertAlmostEqual(win.flips[0] - win.anchor_ns, 1e9 / 60, delta=1)
 
     def test_manual_target_exists_only_during_actual_dot_or_stimulus_display(self):
         _, _, starts, _, _, win = self.exercise(config_updates={'center_point': [30, 40]})

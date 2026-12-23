@@ -63,6 +63,7 @@ from bin.afc_geometry import (
 from bin.afc_stimuli import (
     generate_sampled_trial as _generate_active_foraging_trial,
     decode_sampled_trial as _decode_trial_payload,
+    luminance_probabilities,
     render_afc_stimuli,
     validate_luminance_levels,
 )
@@ -90,7 +91,7 @@ from bin.automatic_recalibration import OffsetRecalibration, poll_manual_recalib
 from bin.network_events import load_network_event_settings
 from bin.task_lifecycle import USER_EXIT_CODE
 import numpy as np
-from bin.config import choice_delay_values, load_config, resolve_subject_mapped_value, validate_config
+from bin.config import choice_delay_values, load_config, resolve_subject_mapped_value, validate_config, validate_sync_override
 from bin.initiation import INITIATION_CONFIG_KEYS, initiation_cue_position, resolve_initiation_config
 from bin.screen import (
     ExperimenterPreview,
@@ -314,17 +315,22 @@ def run_task(
     reference: Optional[dict] = None,
     reference_info: Optional[dict] = None,
     use_luminance_levels: Optional[list[int]] = None,
+    sync_override: bool = False,
+    luminance_level_dist: Optional[list[float]] = None,
 ):
     validate_choice_tone(choice_period_idicator_tone)
+    validate_sync_override(sync_override)
     ref_prob = reference_probability(reference)
     n_lum_levels = 1 if n_lum_levels is None else int(n_lum_levels)
     ordinary_levels = (
         tuple(range(n_lum_levels)) if use_luminance_levels is None else
         validate_luminance_levels(use_luminance_levels, n_lum_levels, field="use_luminance_levels")
     )
+    ordinary_probs = luminance_probabilities(luminance_level_dist, n_lum_levels, levels=ordinary_levels)
     reference_levels = reference_luminance_levels(
         reference, n_lum_levels, default_levels=ordinary_levels,
     ) if ref_prob else None
+    reference_probs = ordinary_probs if ref_prob and "luminance_levels" not in reference else None
     delays = choice_delay_values(choice_delay)
     # Keep placement and stimulus sequences independent of the delay schedule.
     delay_rng = random.Random(None if seed is None else f"choice-delay:{seed}")
@@ -612,7 +618,7 @@ def run_task(
     if ref_prob:
         references = ReferenceSchedule(
             reference_info, ref_prob=ref_prob, shape_ids=shape_ids, color_id_matrix=color_id_matrix,
-            luminance_levels=reference_levels,
+            luminance_levels=reference_levels, luminance_probs=reference_probs,
         )
         reference_images = render_afc_stimuli(
             references.pairs, shapes=shapes, colors=colors, image_size=image_size, bg=bg,
@@ -622,7 +628,9 @@ def run_task(
         msg_logger.log("INFO", "reference_info " + json.dumps({
             "ref_prob": ref_prob, "start_permutation": reference_info["start_permutation"],
             "start_position": reference_info["start_position"], "block_seed": reference_info["block_seed"],
+            "luminance_seed": reference_info.get("luminance_seed", reference_info["block_seed"]),
             "luminance_levels": reference_levels,
+            "luminance_probabilities": reference_probs,
         }))
 
     win, main_screen, experimenter_screen = utils.setup_task_window(
@@ -775,14 +783,17 @@ def run_task(
     except Exception:
         pass
     session_logs.set_eye_tracking_screen(main_scene_size, stimulus_rotation_degrees)
-    utils.configure_sync_bar(
+    sync_display = utils.configure_sync_bar(
         win, sync_bar, sync_pin=sync_pin, event_logger=logger,
         block_context_symbol=block_context_symbol,
         session_logs=session_logs, screen_config=screen_config,
         experimenter_preview=experimenter_preview,
         rotation_degrees=stimulus_rotation_degrees,
-        frame_duration_s=frame_dur, msg_logger=msg_logger,
+        frame_duration_s=frame_dur, msg_logger=msg_logger, event_driven=sync_override,
     )
+    trial_sync_active = sync_override and sync_display is not None
+    if trial_sync_active:
+        sync_display.set_intertrial_idle(True)
     reward_counts = {0: 0, 1: 0, 2: 0, 3: 0}
     try:
         msg_logger.log(
@@ -964,6 +975,7 @@ def run_task(
         "num_afc": int(num_afc),
         "n_lum_levels": int(n_lum_levels),
         "use_luminance_levels": ordinary_levels,
+        "luminance_level_dist": luminance_level_dist,
         # Attempts continue until n registered choices, including replacement
         # attempts after hold failures, gaze timeouts and unanswered choices.
         "n_trials": 0,
@@ -1113,10 +1125,26 @@ def run_task(
                 task_end_notes = "experimenter_exit"
                 msg_logger.log("WARN", "experimenter_exit_before_trial_start")
                 break
-            payload = buffer_mgr.get_next_trial()
-            trial_options, trial_option_meta, preloaded = _decode_trial_payload(payload)
+            if trial_sync_active:
+                payload = buffer_mgr.get_next_trial(timeout=0)
+                deadline = time.perf_counter() + 30.0
+                while payload is None:
+                    if _poll_experimenter_controls():
+                        task_end_notes = "experimenter_exit"
+                        msg_logger.log("WARN", "experimenter_exit_before_trial_start")
+                        break
+                    utils.service_sync_bar(win)
+                    remaining = deadline - time.perf_counter()
+                    if remaining <= 0:
+                        raise RuntimeError("Trial generation worker timed out")
+                    payload = buffer_mgr.get_next_trial(timeout=min(0.01, remaining))
+                if payload is None:
+                    break
+            else:
+                payload = buffer_mgr.get_next_trial()
             if payload.get("type") == "done":
                 break
+            trial_options, trial_option_meta, preloaded = _decode_trial_payload(payload)
             trial_num = int(payload.get("trial_idx", trial_num))
             trial_meta = {}
             has_reference = references is not None and references.replace_first(
@@ -1140,6 +1168,8 @@ def run_task(
                 msg_logger.log("INFO", f"position_assigned trial_num={trial_num} option_num={i} screen_px={pos}")
 
             _show_preview_idle()
+            if trial_sync_active:
+                sync_display.set_intertrial_idle(False)
             aborted, choice_info = utils.present_trial_with_persistent_dots(
                 win=win,
                 preloaded=preloaded,
@@ -1178,6 +1208,7 @@ def run_task(
                 saccade_wait_timeout_s=saccade_wait_timeout_s,
                 require_saccade_to_all_options=require_saccade_to_all_options,
                 on_choice_start=(lambda: choice_tone.start(trial_num)) if choice_tone is not None else None,
+                sync_override=trial_sync_active,
             )
             if aborted:
                 if task_end_notes == "done" and _poll_experimenter_controls():
@@ -1187,6 +1218,8 @@ def run_task(
                     task_end_notes = "aborted"
                     msg_logger.log("WARN", f"trial_aborted trial_num={trial_num}")
                 break
+            if trial_sync_active:
+                sync_display.set_intertrial_idle(True)
 
             chosen_idx_row_1based = choice_info.get("chosen_index") if choice_info is not None else None
             if chosen_idx_row_1based is not None:
@@ -1528,6 +1561,7 @@ def main():
             raspi=_get("raspi", cfg.get("raspi", False)),
             sync_pin=sync_pin,
             sync_bar=sync_bar,
+            sync_override=cfg.get("sync_override", False),
             daq_address=daq_address,
             daq_module_name=daq_module_name,
             pump_pin=pump_pin,
@@ -1551,6 +1585,7 @@ def main():
             n_shapes_expected=n_shapes_expected,
             n_lum_levels=n_lum_levels,
             use_luminance_levels=_get("use_luminance_levels"),
+            luminance_level_dist=cfg.get("luminance_level_dist"),
             config_name=config_name,
             buffer_len_trials=buffer_len_trials,
             stroke_width=stroke_width,

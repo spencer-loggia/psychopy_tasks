@@ -336,6 +336,7 @@ def _decode_worker(
         frame_deadline = time.monotonic() + float(seek_timeout_s)
         produced = 0
         info_sent = False
+        first_pts = None
 
         while produced < layout.frame_count and not stop_event.is_set():
             slot_index = _queue_get_until_stopped(free_slots, stop_event)
@@ -390,6 +391,11 @@ def _decode_worker(
                     # expires. Later frames remain strictly contiguous.
                     if abs(pts - expected_pts) > pts_tolerance_s:
                         continue
+                    first_pts = pts
+                elif absolute_frame_index == 1 and pts == first_pts and time.monotonic() < frame_deadline:
+                    # ffpyplayer can return the initial image twice. Wait for
+                    # the second source timestamp before filling this slot.
+                    continue
                 if abs(pts - expected_pts) > pts_tolerance_s:
                     raise RuntimeError(
                         f"ffpyplayer frame {absolute_frame_index} PTS {pts:.6f}s "

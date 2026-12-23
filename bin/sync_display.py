@@ -97,7 +97,7 @@ class PendingSceneBuffer:
 
 class SyncDisplay:
     def __init__(self, win, bar, frame_duration_s, *, scene_buffer=None, gpio_module=None,
-                 gpio_chip=None, codeword_callback=None):
+                 gpio_chip=None, codeword_callback=None, event_driven=False):
         self.win = win
         self.bar = bar
         self.codeword_callback = codeword_callback
@@ -112,6 +112,10 @@ class SyncDisplay:
         self._header_complete = False
         self._footer_started = False
         self._footer_complete = False
+        self.event_driven = event_driven
+        self._intertrial_idle = False
+        self._task_transition = None
+        self._codeword_active = False
         # A symbol occupies whole refreshes and is never shorter than 1/15 s.
         frames = max(1, math.ceil(1 / (BIT_RATE_HZ * self.frame_duration_s) - 1e-9))
         self.bar.bit_period_ns = math.ceil(max(1 / BIT_RATE_HZ, frames * self.frame_duration_s) * 1e9)
@@ -132,8 +136,17 @@ class SyncDisplay:
         return self.last_flip_perf_s + frames * self.frame_duration_s
 
     def flip(self, *args, **kwargs):
+        task_transition, self._task_transition = self._task_transition, None
+        return self._present(args, kwargs, allow_random=not self.event_driven,
+                             task_transition=task_transition)
+
+    def _present(self, args, kwargs, *, allow_random, task_transition=None):
         queued = len(self.win._toCall)
-        self.bar.prepare_flip(self._next_refresh(time.perf_counter()) + self.frame_duration_s / 2)
+        target = self._next_refresh(time.perf_counter()) + self.frame_duration_s / 2
+        if allow_random and task_transition is None:
+            self.bar.prepare_flip(target)
+        else:
+            self.bar.prepare_flip(target, allow_random=allow_random, task_transition=task_transition)
         self.win.callOnFlip(self._capture_flip)
         # Keep the display timestamp and GPIO edge ahead of task callbacks
         # (which may reset input devices or do more expensive bookkeeping).
@@ -148,8 +161,22 @@ class SyncDisplay:
         self.bar.flush_events()
         return result
 
+    def request_task_transition(self, event=None, *, phase=None):
+        """Put one inversion or explicit phase on the next ordinary task swap."""
+        if self.event_driven and not self.closed and not self._codeword_active:
+            if phase is not None and (type(phase) is not int or phase not in (0, 1)):
+                raise ValueError("Task sync phase must be 0, 1, or None")
+            self._task_transition = (event, phase, time.perf_counter_ns())
+
+    def set_intertrial_idle(self, enabled):
+        """Let task-declared static waits service the random sync schedule."""
+        self._intertrial_idle = enabled
+
     def service(self, *, deadline_perf_s=None):
         if self.closed or self.last_flip_perf_s is None:
+            return
+        if self.event_driven and (not self._intertrial_idle or self._codeword_active
+                                  or self._task_transition is not None):
             return
         target = self.bar.next_flip_perf_s
         if target is None:
@@ -162,7 +189,7 @@ class SyncDisplay:
         # preparation. A due bar inversion joins the ordinary task swap.
         if deadline_perf_s is not None and refresh + self.frame_duration_s >= deadline_perf_s:
             return
-        self._flip_sync_only()
+        self._flip_sync_only(allow_random=True)
 
     def _run_word(self, kind, *, mask=False):
         first = True
@@ -186,6 +213,7 @@ class SyncDisplay:
             )
 
     def _codeword_mode(self, active):
+        self._codeword_active = active
         self.bar.preview_enabled = not active
         if not active and self.bar.preview_callback is not None:
             self.bar.preview_callback(self.bar.phase)
@@ -194,13 +222,18 @@ class SyncDisplay:
 
     def start_block_signal(self, experiment_number=0, block_number=0):
         """Finish the identity codeword before allowing task presentation."""
-        if self.closed or not self.bar.start(
-            block_start=True, experiment_number=experiment_number, block_number=block_number,
-        ):
+        if self.closed or self._header_complete:
+            return
+        if self.event_driven:
+            self._flip_sync_only(mask=True)
+            self._hold_codeword_guard(self.last_flip_perf_s)
+        if not self.bar.start(block_start=True, experiment_number=experiment_number, block_number=block_number):
             return
         self._codeword_mode(True)
         try:
             self._run_word("start")
+            if self.event_driven:
+                self._hold_codeword_guard(self.last_flip_perf_s)
             self._header_complete = True
         finally:
             self._codeword_mode(False)
@@ -212,10 +245,15 @@ class SyncDisplay:
         if self._footer_started:
             raise RuntimeError("The block end codeword was interrupted and is incomplete")
         self._footer_started = True
+        if self.event_driven:
+            self.set_intertrial_idle(False)
+            self._task_transition = None
+            self._flip_sync_only(mask=True, task_transition=(None, 0, time.perf_counter_ns()))
+            self._hold_codeword_guard(self.last_flip_perf_s)
         self.bar.finish(experiment_date)
         self._codeword_mode(True)
         try:
-            self._run_word("end", mask=True)
+            self._run_word("end", mask=not self.event_driven)
             # Return mask and GPIO to idle on a real swap after the final hold.
             self.bar.idle()
             self._flip_sync_only()
@@ -223,7 +261,10 @@ class SyncDisplay:
         finally:
             self._codeword_mode(False)
 
-    def _flip_sync_only(self, *, mask=False):
+    def _hold_codeword_guard(self, onset_perf_s):
+        frame_timing.wait_until(onset_perf_s + 3 * self.bar.bit_period_ns / 1e9)
+
+    def _flip_sync_only(self, *, mask=False, allow_random=None, task_transition=None):
         """Swap just the bar, leaving the next task scene and callbacks queued."""
         pending = {}
         for name in ("_toCall", "_toLog", "_toDraw", "_toDrawDepths"):
@@ -235,7 +276,8 @@ class SyncDisplay:
             try:
                 if mask:
                     self.win.clearBuffer()
-                self.flip()
+                self._present((), {}, allow_random=not self.event_driven if allow_random is None else allow_random,
+                              task_transition=task_transition)
                 self.extra_flip_count += 1
             finally:
                 self.buffer.restore()
@@ -263,7 +305,7 @@ class SyncDisplay:
 def configure_sync_bar(
     win, config=None, *, sync_pin=18, event_logger=None,
     experimenter_preview=None, rotation_degrees=0, frame_duration_s=1 / 60,
-    msg_logger=None, experiment_number=0, block_number=0, before_start=None,
+    msg_logger=None, experiment_number=0, block_number=0, before_start=None, event_driven=False,
 ):
     config = SyncBarConfig.from_mapping(config, sync_pin=sync_pin)
     sync_pin = config.sync_pin
@@ -304,13 +346,14 @@ def configure_sync_bar(
             preview_callback = experimenter_preview.set_sync_bar_phase
         bar = SyncBar(
             win, config, rotation_degrees=rotation_degrees,
-            event_logger=event_logger, gpio_module=gpio, gpio_chip=chip,
+            event_logger=event_logger, message_logger=msg_logger, gpio_module=gpio, gpio_chip=chip,
             sync_pin=sync_pin, preview_callback=preview_callback,
         )
         display = SyncDisplay(
             win, bar, frame_duration_s, gpio_module=gpio, gpio_chip=chip,
             codeword_callback=(getattr(experimenter_preview, "set_sync_codeword", None)
                                if experimenter_preview is not None else None),
+            event_driven=event_driven,
         )
         if before_start is not None:
             before_start()

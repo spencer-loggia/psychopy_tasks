@@ -20,6 +20,7 @@ from .frame_timing import plan_frame_duration
 
 REQUIRED_VIDEO_CODEC = "hevc"
 REQUIRED_VIDEO_PIXEL_FORMAT = "yuv420p"
+VideoSourceSpec = str | Path | Sequence[str | Path | float]
 
 _SEQUENCE = struct.Struct("<Q")
 _SLOT_METADATA = struct.Struct("<QqIIIddq")
@@ -31,34 +32,76 @@ def _slot_metadata_offset(slot_index: int) -> int:
     return _SEQUENCE.size + (int(slot_index) * _SLOT_METADATA.size)
 
 
-def resolve_video_files(video_files: Sequence[str] | Mapping[str, str]) -> list[Path]:
+@dataclass(frozen=True)
+class VideoSource:
+    path: Path
+    bounds_s: tuple[float, float] | None = None
+
+
+def _video_file_entries(video_files):
     if isinstance(video_files, Mapping):
         if any(not isinstance(name, str) or not name.strip() for name in video_files):
             raise ValueError("video_files keys must be non-empty video names")
-        video_files = list(video_files.values())
-    if isinstance(video_files, (str, bytes)) or not isinstance(video_files, Sequence):
-        raise ValueError("video_files must be a list of paths or a mapping of video names to paths")
+        entries = video_files.items()
+    elif isinstance(video_files, Sequence) and not isinstance(video_files, (str, bytes)):
+        entries = enumerate(video_files)
+    else:
+        raise ValueError("video_files must be a list or a mapping of video names to sources")
     if not video_files:
-        raise ValueError("video_files must contain at least one video file path")
+        raise ValueError("video_files must contain at least one video source")
+    return entries
 
-    resolved: list[Path] = []
-    for index, value in enumerate(video_files):
-        if not isinstance(value, (str, Path)) or not str(value).strip():
-            raise ValueError(f"video_files[{index}] must be a non-empty path")
-        path = Path(value).expanduser()
-        if not path.is_absolute():
-            path = path.absolute()
-        if not path.is_file():
-            raise FileNotFoundError(f"Video file not found: {path}")
-        resolved.append(path)
-    return resolved
+
+def _video_path(value, field):
+    if not isinstance(value, (str, Path)) or not str(value).strip():
+        raise ValueError(f"{field} must be a non-empty path")
+    return Path(value).expanduser()
+
+
+def _resolve_video_path(path):
+    path = path.absolute()
+    if not path.is_file():
+        raise FileNotFoundError(f"Video file not found: {path}")
+    return path
+
+
+def parse_video_source(value, *, field: str) -> VideoSource:
+    """Parse a path or a path with allowed seconds measured from the first frame."""
+    if not isinstance(value, (list, tuple)):
+        return VideoSource(_video_path(value, field))
+    if len(value) != 3:
+        raise ValueError(f"{field} must be a path or [PATH, START_SECONDS, END_SECONDS]")
+    path, start, end = value
+    if (
+        any(type(bound) not in (int, float) or not math.isfinite(bound) for bound in (start, end))
+        or not 0 <= start < end
+    ):
+        raise ValueError(f"{field} bounds must be finite seconds with 0 <= start < end")
+    return VideoSource(_video_path(path, field), (float(start), float(end)))
+
+
+def resolve_video_files(video_files: Sequence[str] | Mapping[str, str]) -> list[Path]:
+    return [
+        _resolve_video_path(_video_path(value, f"video_files[{key!r}]"))
+        for key, value in _video_file_entries(video_files)
+    ]
+
+
+def resolve_video_sources(
+    video_files: Sequence[VideoSourceSpec] | Mapping[str, VideoSourceSpec],
+) -> list[VideoSource]:
+    sources = []
+    for key, value in _video_file_entries(video_files):
+        source = parse_video_source(value, field=f"video_files[{key!r}]")
+        sources.append(VideoSource(_resolve_video_path(source.path), source.bounds_s))
+    return sources
 
 
 def validate_video_source(
     video_path: Path, stream: dict[str, Any], *, clip_duration_seconds: float,
-    frame_rate: float, require_pi5_compatible: bool = False,
-) -> None:
-    """Apply the same source/clip/codec checks to task and calibration videos."""
+    frame_rate: float | None, require_pi5_compatible: bool = False,
+) -> float:
+    """Validate the media and return the frame rate to use for playback."""
     validate_hevc_stream(
         video_path,
         stream,
@@ -79,7 +122,7 @@ def validate_video_source(
     )
     if probed_rate <= 0.0:
         raise ValueError(f"Video frame rate is missing or invalid: {video_path}")
-    if abs(probed_rate - frame_rate) > 0.001:
+    if frame_rate is not None and abs(probed_rate - frame_rate) > 0.001:
         raise ValueError(
             f"Video frame rate {probed_rate:.6f} does not match configured "
             f"frame_rate {frame_rate:.6f}: {video_path}. Normalize the "
@@ -97,6 +140,19 @@ def validate_video_source(
             f"({average_rate:.6f}/{nominal_rate:.6f}): {video_path}. "
             "Normalize it to exact CFR during preprocessing."
         )
+    return probed_rate if frame_rate is None else frame_rate
+
+
+def parse_video_frame_rate(value) -> float | str:
+    if value == "source":
+        return value
+    try:
+        rate = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("frame_rate must be a positive finite value or 'source'") from exc
+    if not math.isfinite(rate) or rate <= 0.0:
+        raise ValueError("frame_rate must be a positive finite value or 'source'")
+    return rate
 
 
 def parse_frame_rate(value: Any) -> float:
@@ -309,15 +365,40 @@ def plan_video_refresh_cadence(
     )
 
 
+def video_clip_bounds(
+    stream: dict[str, Any], bounds_s: tuple[float, float] | None = None,
+) -> tuple[float, float]:
+    """Limit the configured interval to the available source duration."""
+    source_duration_s = video_duration_seconds(stream)
+    if bounds_s is None:
+        return 0.0, source_duration_s
+    return bounds_s[0], min(bounds_s[1], source_duration_s)
+
+
+def video_clip_start_frames(
+    bounds_s: tuple[float, float], frame_count: int, frame_rate: float,
+) -> tuple[int, int]:
+    """Return the inclusive range of frame-aligned starts that fit the bounds."""
+    start_s, end_s = bounds_s
+    first = math.ceil(start_s * frame_rate - 1e-9)
+    last = math.floor(end_s * frame_rate + 1e-9) - frame_count
+    if first > last:
+        raise ValueError(
+            f"No frame-aligned clip of {frame_count / frame_rate:g}s fits bounds [{start_s:g}, {end_s:g}]"
+        )
+    return first, last
+
+
 def select_random_video_clip(
     stream: dict[str, Any],
     clip_duration_s: float,
     *,
     rng: Optional[random.Random] = None,
     frame_rate: float = 30.0,
+    bounds_s: tuple[float, float] | None = None,
 ) -> VideoClipSelection:
     """Select a random clip on the configured video-frame timebase."""
-    return plan_video_clip(stream, clip_duration_s, rng=rng, frame_rate=frame_rate)
+    return plan_video_clip(stream, clip_duration_s, rng=rng, frame_rate=frame_rate, bounds_s=bounds_s)
 
 
 def plan_video_clip(
@@ -327,6 +408,7 @@ def plan_video_clip(
     start_time_s: Optional[float] = None,
     rng: Optional[random.Random] = None,
     frame_rate: float = 30.0,
+    bounds_s: tuple[float, float] | None = None,
 ) -> VideoClipSelection:
     """Plan a clip at a fixed offset from the source's first frame, or a random offset."""
     clip_duration_s = float(clip_duration_s)
@@ -352,19 +434,23 @@ def plan_video_clip(
             f"source duration {source_duration_s:.6f}"
         )
 
-    maximum_start_s = max(0.0, source_duration_s - scheduled_duration_s)
-    maximum_start_frame = max(
-        0,
-        int(math.floor((maximum_start_s * configured_frame_rate) + 1e-9)),
+    bounds = video_clip_bounds(stream, bounds_s)
+    minimum_start_frame, maximum_start_frame = video_clip_start_frames(
+        bounds, duration_plan.frame_count, configured_frame_rate,
     )
     if start_time_s is None:
-        start_frame = (rng or random.Random()).randint(0, maximum_start_frame)
+        start_frame = (rng or random.Random()).randint(minimum_start_frame, maximum_start_frame)
     else:
-        if not math.isfinite(start_time_s) or not 0 <= start_time_s <= maximum_start_s + 1e-9:
-            raise ValueError(f"Reference start {start_time_s}s is outside the valid range 0–{maximum_start_s}s")
+        minimum_start_s, end_s = bounds
+        maximum_start_s = end_s - scheduled_duration_s
+        if not math.isfinite(start_time_s) or not minimum_start_s <= start_time_s <= maximum_start_s + 1e-9:
+            raise ValueError(
+                f"Reference start {start_time_s:g}s is outside the valid range "
+                f"{minimum_start_s:g}–{maximum_start_s:g}s"
+            )
         start_frame = int(math.floor(start_time_s * configured_frame_rate + 0.5))
-        if start_frame > maximum_start_frame:
-            raise ValueError("Frame-aligned reference clip exceeds the source duration")
+        if not minimum_start_frame <= start_frame <= maximum_start_frame:
+            raise ValueError("Frame-aligned reference clip is outside the allowed bounds")
     start_s = source_time_origin_s + (
         float(start_frame) / configured_frame_rate
     )

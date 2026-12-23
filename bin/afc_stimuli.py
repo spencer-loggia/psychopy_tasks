@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
@@ -24,6 +25,22 @@ def validate_luminance_levels(levels, n_lum_levels: int, *, field: str) -> tuple
             f"from 0 to {n_lum_levels - 1}"
         )
     return tuple(dict.fromkeys(levels))
+
+
+def luminance_probabilities(distribution, n_lum_levels: int, *, levels=None) -> tuple[float, ...] | None:
+    """Validate palette-ordered probabilities and normalize over the allowed levels."""
+    if distribution is None:
+        return None
+    if (not isinstance(distribution, (list, tuple)) or len(distribution) != n_lum_levels
+            or any(type(p) not in (int, float) or not 0 <= p <= 1 for p in distribution)):
+        raise ValueError(f"luminance_level_dist must contain {n_lum_levels} probabilities between 0 and 1")
+    if not math.isclose(math.fsum(distribution), 1.0, rel_tol=1e-6):
+        raise ValueError("luminance_level_dist probabilities must sum to 1")
+    probabilities = distribution if levels is None else [distribution[level] for level in levels]
+    total = math.fsum(probabilities)
+    if total == 0:
+        raise ValueError("luminance_level_dist must assign positive probability to at least one allowed level")
+    return tuple(probability / total for probability in probabilities)
 
 
 @dataclass(frozen=True)
@@ -195,7 +212,7 @@ def generate_sampled_trial(
     trial_idx: int, config: dict, *, forced_option: Optional[Tuple[int, int, int]] = None,
 ) -> dict:
     """
-    Sample base shape/color pairs, then uniform luminance, and render a trial.
+    Sample base shape/color pairs and a luminance for each, then render a trial.
     Called by TrialBufferManager in a background process.
 
     Args:
@@ -242,9 +259,16 @@ def generate_sampled_trial(
         samples = [forced_option]
     else:
         picks = rng.choice(len(base_pairs), size=num_afc, replace=total_nonzero < num_afc, p=flat_probs)
+        probabilities = luminance_probabilities(
+            config.get("luminance_level_dist"), len(color_id_matrix), levels=luminance_levels,
+        )
+        if probabilities is None:
+            luminance_picks = [int(rng.integers(0, len(luminance_levels))) for _ in picks]
+        else:
+            luminance_picks = rng.choice(len(luminance_levels), size=num_afc, p=probabilities)
         samples = [
-            (*base_pairs[int(i)], luminance_levels[int(rng.integers(0, len(luminance_levels)))])
-            for i in picks
+            (*base_pairs[int(i)], luminance_levels[j])
+            for i, j in zip(picks, luminance_picks)
         ]
 
     trial_options: List[Tuple[int, int]] = []

@@ -2,6 +2,7 @@ import math
 import unittest
 from unittest.mock import Mock, patch
 
+from bin import frame_timing
 from bin.frame_timing import (
     FlipTimestamps,
     FrameTransitionScheduler,
@@ -55,6 +56,15 @@ class FrameDurationPlanTests(unittest.TestCase):
 
 
 class FlipTimestampTests(unittest.TestCase):
+    def test_task_sync_marker_is_requested_before_the_only_swap(self):
+        win = Mock()
+        win.flip.side_effect = lambda: win._neuro_tasks_sync_display.request_task_transition.assert_called_once_with(
+            "option_1_on", phase=1,
+        )
+        del win._neuro_tasks_flip_capture
+        flip_with_timestamps(win, sync_event="option_1_on", sync_phase=1)
+        win.flip.assert_called_once_with()
+
     def test_flip_capture_precedes_slow_gpio_callback_and_keeps_native_ns(self):
         now = 9_007_199_254_740_993
 
@@ -144,6 +154,22 @@ class SparseTransitionTimingTests(unittest.TestCase):
 
         self.assertFalse(completed)
 
+    def test_poll_only_wait_preserves_enclosing_deadline(self):
+        presenter = Mock()
+
+        def service():
+            frame_timing.service_background_presenter()
+            return True
+
+        with patch.object(frame_timing, "_background_presenter", presenter):
+            self.assertFalse(wait_until(1.002, poll_callback=service, protect_deadline=False))
+            presenter.service.assert_called_once_with(deadline_perf_s=None)
+            presenter.reset_mock()
+            self.assertFalse(wait_until(2.0, poll_callback=lambda: not wait_until(
+                1.002, poll_callback=service, protect_deadline=False,
+            )))
+            presenter.service.assert_called_once_with(deadline_perf_s=2.0)
+
     def test_scheduler_counts_only_transitions_outside_tolerance(self):
         scheduler = FrameTransitionScheduler(1.0 / 60.0)
 
@@ -167,15 +193,17 @@ class SparseTransitionTimingTests(unittest.TestCase):
             "bin.frame_timing.flip_with_timestamps",
             return_value=timing,
         ) as flip:
+            win = object()
             result = scheduler.flip_at(
-                object(),
+                win,
                 10.0,
                 before_flip_callback=before_flip,
+                sync_event="option_1_off",
             )
 
         self.assertIs(result, timing)
         before_flip.assert_called_once_with()
-        flip.assert_called_once()
+        flip.assert_called_once_with(win, sync_event="option_1_off", sync_phase=None)
         self.assertEqual(scheduler.transition_count, 1)
         self.assertEqual(scheduler.missed_transition_count, 0)
 

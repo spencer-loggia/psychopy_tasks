@@ -268,6 +268,18 @@ class SyncTimingTests(unittest.TestCase):
         # The first two bits are both high: no invented second electrical edge.
         self.assertEqual([call.args[2] for call in self.gpio.gpio_write.call_args_list], [1])
 
+    def test_active_packet_takes_priority_over_task_requests(self):
+        self.bar.start(block_start=True)
+        request = ("option_1_off", 0, self.now_ns)
+        self.assertTrue(self.bar.prepare_flip(10.0, allow_random=False, task_transition=request))
+        self.window.flip()
+        self.assertEqual(self.bar.phase, 1)
+        self.assertIsNone(self.bar.flush_events()[0].task_event)
+        self.assertFalse(self.bar.prepare_flip(10.01, task_transition=request))
+        self.window.flip()
+        self.assertEqual(self.bar.phase, 1)
+        self.gpio.gpio_write.assert_called_once_with(0, 18, 1)
+
     def test_one_edge_per_refresh_and_no_overdue_catchup_burst(self):
         self.bar.start()
         self.assertTrue(self.bar.prepare_flip(20))

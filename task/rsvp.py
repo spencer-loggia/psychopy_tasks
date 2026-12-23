@@ -1,4 +1,4 @@
-"""Fixation-contingent serial presentation of uniform and replayed stimuli."""
+"""Fixation-contingent serial presentation of sampled and replayed stimuli."""
 
 import argparse
 from collections import deque
@@ -16,7 +16,9 @@ if str(_project_root) not in sys.path:
 from psychopy import event, visual
 
 from bin import utils
-from bin.afc_stimuli import load_afc_stimulus_space, decode_sampled_trial, validate_luminance_levels
+from bin.afc_stimuli import (
+    decode_sampled_trial, load_afc_stimulus_space, luminance_probabilities, validate_luminance_levels,
+)
 from bin.affinity import build_main_and_worker_affinity_plan, set_process_cpu_affinity
 from bin.config import load_config, validate_config
 from bin.daqc2_outputs import DAQC2DigitalOutputs, TriggeredDOUTPulseController
@@ -25,7 +27,8 @@ from bin.eye_tracking_config import load_eye_tracking_settings
 from bin.fixation_reward import SustainedFixationReward
 from bin.foraging_replay import RSVPSampler, STATE_KEY as REPLAY_KEY
 from bin.frame_timing import (
-    DEFAULT_FLIP_SUBMISSION_LEAD_FRACTION, flip_with_timestamps, validate_requested_durations, wait_until,
+    DEFAULT_FLIP_SUBMISSION_LEAD_FRACTION, flip_with_timestamps, service_background_presenter,
+    validate_requested_durations, wait_until,
 )
 from bin.logger import SessionLogBundle
 from bin.live_settings import reward_settings
@@ -93,12 +96,14 @@ def run_task(cfg, *, screen_config, config_path=None):
     levels = cfg.get("use_luminance_levels")
     if levels is not None:
         levels = validate_luminance_levels(levels, space.n_lum_levels, field="use_luminance_levels")
+    luminance_level_dist = cfg.get("luminance_level_dist")
+    luminance_probabilities(luminance_level_dist, space.n_lum_levels, levels=levels)
     base_pairs = [(shape, color) for shape in range(len(space.shapes)) for color in range(space.n_colors)]
     worker_cfg = dict(
         base_pairs=base_pairs, shape_ids=list(space.shapes), color_id_matrix=space.color_id_matrix.tolist(),
         flat_probs=[1 / len(base_pairs)] * len(base_pairs), total_nonzero=len(base_pairs),
         num_afc=1, n_lum_levels=space.n_lum_levels, n_trials=0, image_size=image_size,
-        use_luminance_levels=levels,
+        use_luminance_levels=levels, luminance_level_dist=luminance_level_dist,
         bg=space.bg, shapes={str(k): str(v) for k, v in space.shapes.items()},
         colors=space.colors, seed=cfg.get("seed"),
         **{key: cfg.get(key) for key in ("stroke_width", "stroke_color", "stroke_linejoin", "stroke_linecap")},
@@ -136,7 +141,7 @@ def run_task(cfg, *, screen_config, config_path=None):
         messages.log("INFO", f"session_start task=rsvp config_name={cfg['config_name']} "
                      f"subject={str(cfg['subject']).strip()} session_dir={logs.session_dir}")
         if sampler.probability and not sampler.pool:
-            messages.log("WARN", f"{REPLAY_KEY} missing or empty, using uniform RSVP draws")
+            messages.log("WARN", f"{REPLAY_KEY} missing or empty, using fresh RSVP draws")
         win, main, experimenter = utils.setup_task_window(
             screen_config, bg_rgb_255=space.bg, fullscreen=cfg.get("fullscreen", True),
             size=cfg.get("win_size"), allow_same_screen=True,
@@ -364,6 +369,11 @@ def run_task(cfg, *, screen_config, config_path=None):
                 controls()
                 if timeout_active:
                     poll()
+                    if sequence.sync_display is not None:
+                        deadline = policy.blocked_until_s
+                        service_background_presenter(
+                            deadline_perf_s=deadline if time.perf_counter() < deadline else None,
+                        )
                 payload = buffer.get_next_trial(timeout=0.01)
             pairs, metadata, rendered = decode_sampled_trial(payload)
             pair = pairs[0]
@@ -382,6 +392,12 @@ def run_task(cfg, *, screen_config, config_path=None):
         # All textures for an uninterrupted block are prepared before its cue.
         # Only interrupted ordinary items need a new draw during timeout.
         prepared = deque(prepare() for _ in range(n))
+        if luminance_level_dist is None:
+            sampling = ("uniform_and_active_foraging_replay" if sampler.pool else
+                        "uniform_base_pairs_and_luminance_with_replacement")
+        else:
+            sampling = ("weighted_luminance_and_active_foraging_replay" if sampler.pool else
+                        "uniform_base_pairs_and_weighted_luminance_with_replacement")
         messages.log("INFO", "rsvp_settings " + json.dumps({
             "stimuli": {
                 "shapes_tsv": str(Path(cfg["shapes_tsv"]).resolve()),
@@ -389,8 +405,8 @@ def run_task(cfg, *, screen_config, config_path=None):
                 "n_shapes": len(space.shapes), "n_colors": space.n_colors,
                 "n_lum_levels": space.n_lum_levels, "seed": cfg.get("seed"),
                 "use_luminance_levels": levels,
-                "sampling": ("uniform_and_active_foraging_replay" if sampler.pool else
-                             "uniform_base_pairs_and_luminance_with_replacement"),
+                "luminance_level_dist": luminance_level_dist,
+                "sampling": sampling,
                 "re_presentation_prob": sampler.probability,
                 "re_presentation_pool_size": len(sampler.pool),
                 "image_size": image_size, "background_rgb": space.bg,
@@ -439,12 +455,21 @@ def run_task(cfg, *, screen_config, config_path=None):
                      f"duration={duration:.6f}s-> {sequence.duration.frame_count}fr({sequence.duration.scheduled_s:.6f}s) "
                      f"iti={iti:.6f}s-> {sequence.iti.frame_count}fr({sequence.iti.scheduled_s:.6f}s)")
         messages.log("INFO", f"task_ready n_trials={n} prepared_trials={len(prepared)}")
-        utils.configure_sync_bar(
+        event_driven = cfg.get("sync_override", False)
+        sync_display = utils.configure_sync_bar(
             win, cfg.get("sync_bar"), sync_pin=cfg.get("sync_pin", 18), event_logger=logger,
             session_logs=logs, screen_config=screen_config, experimenter_preview=preview,
             rotation_degrees=rotation, frame_duration_s=frame_s, msg_logger=messages,
-            block_context_symbol=cfg.get("block_context_symbol"),
+            block_context_symbol=cfg.get("block_context_symbol"), event_driven=event_driven,
         )
+        if event_driven:
+            sequence.sync_display = sync_display
+        event_sync_active = sequence.sync_display is not None
+
+        def poll_acquisition():
+            return poll() or policy.active
+
+        acquisition_poll = poll_acquisition if event_sync_active else poll
         while sequence.completed_trials < n:
             interrupted = None
             timeout_active = False
@@ -462,8 +487,10 @@ def run_task(cfg, *, screen_config, config_path=None):
                     timestamp_perf_ns=cue_on.actual_perf_ns, requested_timestamp_perf_ns=cue_on.requested_perf_ns,
                 )
                 show_preview(cue=True)
+                sequence.set_sync_idle(True)
                 while not policy.active and interrupted is None:
-                    wait_until(time.perf_counter() + AFC_INPUT_POLL_INTERVAL_S, poll_callback=poll)
+                    wait_until(time.perf_counter() + AFC_INPUT_POLL_INTERVAL_S,
+                               poll_callback=acquisition_poll, protect_deadline=not event_sync_active)
             else:
                 # Check touch/exit first, then start the normal reward schedule
                 # immediately, without a cue flip or fixation dwell.
@@ -483,7 +510,7 @@ def run_task(cfg, *, screen_config, config_path=None):
                 if offset is not None:
                     prepared.popleft()
                     if current_item["re_presentation_fallback"] and not warned_exhausted:
-                        messages.log("WARN", f"{REPLAY_KEY} exhausted for new draws, using uniform RSVP draws")
+                        messages.log("WARN", f"{REPLAY_KEY} exhausted for new draws, using fresh RSVP draws")
                         warned_exhausted = True
                     if not completed and (current_item.get("outcome") == "blink" or replay_index is not None):
                         # Preserve this texture for a later valid attempt without
@@ -508,6 +535,7 @@ def run_task(cfg, *, screen_config, config_path=None):
                     begin_timeout(flip_with_timestamps(win))
                 show_preview()
                 timeout_active = True
+                sequence.set_sync_idle(True)
                 logs.flush()
                 while len(prepared) < n - sequence.completed_trials:
                     prepared.append(prepare())
@@ -515,7 +543,11 @@ def run_task(cfg, *, screen_config, config_path=None):
                 if interrupted == "experimenter_exit":
                     raise _ExitRequested
                 while time.perf_counter() < policy.blocked_until_s or touch_down:
-                    wait_until(time.perf_counter() + AFC_INPUT_POLL_INTERVAL_S, poll_callback=poll)
+                    now = time.perf_counter()
+                    timed_wait = event_sync_active and now < policy.blocked_until_s
+                    deadline = policy.blocked_until_s if timed_wait else now + AFC_INPUT_POLL_INTERVAL_S
+                    wait_until(deadline, poll_callback=poll,
+                               protect_deadline=timed_wait or not event_sync_active)
                     if interrupted == "experimenter_exit":
                         raise _ExitRequested
         return status

@@ -979,20 +979,22 @@ Other tasks use the same session packaging and shared schemas but simpler task-s
 
 - `random_image_sequence` treats each image presentation as a trial and logs one behavior row per image.
 - `afc_trial_sequence` logs one behavior row per trial, including the option list and any choice touch.
-- `play_video` takes a `video_files` list or name-to-path mapping, a required
+- `play_video` takes a `video_files` list or mapping of video names to sources, a required
   `clip_duration_seconds`, and a positive `num_clips`. Subject-screen taps do
-  not interrupt playback. The task completes after `num_clips` clips. Each
-  ordinary trial randomly selects one source, uniformly selects a valid temporal start
-  aligned to that source's PTS origin and configured video-frame timebase, and
-  presents the fixed-duration clip without extracting a temporary file. A
+  not interrupt playback. The task completes after `num_clips` clips. Each source
+  is either a path or `[PATH, START_SECONDS, END_SECONDS]`, measured from the first
+  source frame. A path on its own allows the entire video. Each ordinary trial
+  selects a source in proportion to the length of its allowed interval within the
+  video, uniformly selects a frame-aligned start that keeps the full clip inside
+  that interval, and presents the fixed-duration clip without extracting a temporary file. A
   dedicated `multiprocessing` `spawn` worker uses ffpyplayer directly to seek,
-  decode, center-crop, and prepare that clip. `frame_rate` defaults to `30` and must
-  match the probed source rate; rate conversion belongs in offline
-  preprocessing so runtime playback never synthesizes or discards a source
-  frame. The requested duration is rounded only to the nearest count of video
+  decode, center-crop, and prepare that clip. A numeric `frame_rate` (default `30`)
+  requires every source to match that rate. Set `frame_rate` to `"source"` to play
+  each file at its probed constant rate. Playback presents every source frame.
+  The requested duration is rounded to the nearest count of video
   frames; both the original request and scheduled duration are logged.
 - Sources must be HEVC Main/yuv420p. The task probes each unique path once and
-  refuses incompatible media or sources shorter than the requested clip.
+  rejects incompatible media and intervals that cannot fit a frame-aligned clip.
 - The behavior row for each completed or user-aborted trial records the full
   source path, requested and actual source timestamps, first-frame
   flip-completion time, last-frame end flip-completion time,
@@ -1167,13 +1169,13 @@ Video Reference Clips
 ```json
 {
   "video_files": {
-    "monkey_kingdom": "/mnt/data/stim_videos/preproc/monkey_kingdom.mp4"
+    "monkey_kingdom": ["/mnt/data/stim_videos/preproc/monkey_kingdom.mp4", 18, 4580]
   },
   "clip_duration_seconds": 80.0,
   "num_clips": 1,
   "frame_rate": 24,
   "reference": {
-    "ref_prob": 0.5,
+    "ref_every": 2,
     "clips": [
       ["mk_1", "monkey_kingdom", 600],
       ["mk_2", "monkey_kingdom", 2800]
@@ -1182,14 +1184,17 @@ Video Reference Clips
 }
 ```
 
-- Each clip slot independently uses a reference with probability `reference.ref_prob`. Otherwise the task
-  selects a random clip. Omit `reference`, set `enabled` to false or set `ref_prob` to zero for random playback only.
+- `reference.ref_every` plays a reference on every Nth visible clip. A value of `1` plays references on every trial,
+  `2` plays them on clips 2, 4, 6, and so on, and `3` plays them on clips 3, 6, 9, and so on.
+  Omit `reference` or set `enabled` to false for random playback only. Older video configs that use `ref_prob`
+  run on the nearest whole-number interval to `1 / ref_prob`, with zero disabling references.
 - Clip names must be unique. Video names select keys in `video_files`. Start times are seconds from the first
-  source frame, rounded to the nearest frame. Every reference must fit the configured clip duration.
-- The launcher saves each shuffle, the current position and a history of displayed clips in `state.json`
-  under `video_reference`. The first visible frame counts once, even if playback stops early. A failed seek
-  before onset leaves the clip next in the sequence.
-- The block's `reference_info` records the starting order and position, then `ref_set` and `num_shown` at block end.
+  source frame, rounded to the nearest frame. Every reference clip must fit within its source's allowed interval.
+- The launcher saves the visible clip count, shuffle position, and reference history in `state.json` under
+  `video_reference`. The cadence continues across blocks using the same reference clips. The first visible frame
+  counts once, even if playback stops early. A failed seek before onset leaves the count and shuffle position in place.
+- The block's `reference_info` records the starting order, position, and clip count, then `ref_set`, `num_shown`,
+  and `num_clips_shown` at block end.
   Check `reference_clip` in the message log and `reference_clip_name`, `reference_video_name` and
   `reference_shown` in the behavior log.
 
@@ -1935,12 +1940,20 @@ each line is at most 0.190 after Gaussian smoothing with σ = 0.75 bins on both 
   starts a fresh cycle. The launcher saves each pair's current cycle in `position_history` at block close,
   keyed by `"shape_index,color_index"` with `[x, y]` centers. Each `reference_option` message includes `screen_px`.
 - `reference.luminance_levels` optionally limits reference options to a non-empty list of zero-based palette
-  indices. The task samples uniformly from the distinct allowed indices and preloads one image per reference
-  row per block. When omitted, references use the same luminance choices as ordinary options.
+  indices. Within each complete permutation, counts across distinct levels differ by at most one for
+  the full list and for each reference set. Across as many consecutive permutations as there are levels,
+  every reference row appears once at each level. The schedule resumes across blocks with the reference
+  cursor and assumes the allowed levels stay the same. The task preloads the allowed image variants.
+  When the list is omitted, references inherit the ordinary levels and any configured luminance weights.
+  With unequal weights, each complete permutation allocates each level within one presentation of
+  its weighted target. Each `reference_option` receipt records the luminance and permutation position.
 - Top-level `use_luminance_levels` limits ordinary active-foraging options to the listed zero-based palette
   indices. For example, `"use_luminance_levels": [5]` selects the middle luminance of the 11-level CSC2
   palettes. Omit the field to use the full palette. An explicit `reference.luminance_levels` takes
   precedence for references.
+- `luminance_level_dist` assigns one probability to each luminance level in palette order. The probabilities
+  must sum to 1 within rounding tolerance. If `use_luminance_levels` is set, the task renormalizes the
+  probabilities over those levels. Omit `luminance_level_dist` for uniform sampling.
 - Only a visible reference advances the sequence, even if no choice follows. If fixation or hold fails before
   onset, the next attempt gets a fresh draw. The unseen row stays next in the sequence.
 - When all options appear, references occupy an expected `ref_prob / num_afc` of option slots (4% here).
@@ -2151,6 +2164,34 @@ and then exactly 16 payload bits; damaged timing/markers should be rejected, not
 The payload has no checksum or error correction. Physical display/video/GPIO timing still
 requires validation on the recording rig.
 
+Active foraging and RSVP can opt into scene-aligned synchronization with the top-level
+`"sync_override": true` setting in their task config. The bar must also be enabled by the
+task or launcher. Missing or false `sync_override` keeps the standard randomized train.
+
+- **Active foraging** inverts the bar on each major displayed trial transition, including
+  initiation cue, dots, offer reveals and clears, go cue, and the outcome clear. When two
+  events share a display swap, such as the last offer offset and delay onset, they share
+  one inversion. Random sync resumes after the trial display clears.
+- **RSVP** inverts the current bar phase on each actual stimulus onset and clear,
+  including interruptions. The phase holds through the timed grey gaps. The random
+  train runs while waiting to acquire or reacquire fixation and during timeouts.
+  When images resume, the first onset inverts whatever phase the idle train left.
+  Use the logged event label to identify an onset or clear. Either can be a rising
+  or falling edge.
+
+Task markers ride the existing display swaps without a sync-only swap or a framebuffer
+copy. The same swaps set GPIO when configured. Match `sync_task_transition` messages to
+`sync_bar_flip` rows using `transition_num` and `sync_transition_num`. The bar edge
+timestamps and phases retain their existing TSV fields. A visible bar change at image
+onset is also a visual event, so shield the patch from the participant if needed.
+
+Opted-in blocks record `"transition_mode": "task_events"` in `sync_protocol.json` and
+hold a neutral guard around the packet boundaries. The 34-bit packets, payloads,
+and symbol holds follow the same format. When decoding these blocks, anchor the
+alignment to matching complete packets before matching the task train. In a regular
+RSVP stream, equally spaced onsets and offsets alone can match at several clock
+offsets. See the [offline decoder guide](analysis/csc2_ephys_20261221_003/offline_sync_override.md).
+
 The experimenter preview shows **Sending codeword…** for each packet instead of mirroring
 its fast individual bits; normal `sync ON` / `sync OFF` indication resumes afterward.
 Visual-only configurations send identical screen packets. A disabled bar adds no packets or
@@ -2242,12 +2283,11 @@ in the display loop.
 
 The manager copies the pending list into the RSVP block config. Each newly
 prepared trial draws a random remaining entry without replacement with probability
-`re_presentation_prob` (0.5 for ephys, default 0). Replay uses the recorded luminance index
-even when it is outside RSVP's `use_luminance_levels`. Fresh draws, including fallbacks,
-sample uniformly with replacement across shapes, colors and the distinct zero-based
-luminance indices in `use_luminance_levels`. Omit the field to draw from all levels.
-An absent, empty or depleted
-pool triggers a warning in `message_log.tsv` and uniform sampling continues.
+`re_presentation_prob` (0.5 for ephys, default 0). Replay uses the recorded luminance index.
+Fresh draws sample shape–color pairs uniformly with replacement. Luminance follows
+`luminance_level_dist` when supplied and is uniform otherwise. `use_luminance_levels`
+limits these draws to the listed zero-based palette indices. An absent, empty or depleted
+pool triggers a warning in `message_log.tsv` and fresh sampling continues.
 With 240 available entries in a 500-image block, replay can account for at most
 48% of completed images. Unused entries carry forward.
 

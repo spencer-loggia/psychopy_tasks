@@ -392,6 +392,129 @@ class SyncDisplayTests(unittest.TestCase):
         gpio.gpiochip_close.assert_called_once_with(9)
 
 
+class EventDrivenSyncDisplayTests(unittest.TestCase):
+    def setUp(self):
+        self.now = 10.0
+        self.win = FakeWindow()
+        self.buffer = FakeSceneBuffer(self.win)
+        self.buffer.save_and_show_front = Mock(wraps=self.buffer.save_and_show_front)
+        self.gpio = Mock()
+        self.logger = Mock()
+        self.messages = Mock()
+        self.bar = SyncBar(
+            self.win, SyncBarConfig(True, 20, 1.0, 0.0), event_logger=self.logger,
+            message_logger=self.messages,
+            rect_factory=lambda *args, **kwargs: Mock(), clock=self.clock_ns,
+            gpio_module=self.gpio, gpio_chip=0, sync_pin=16,
+        )
+        original_flip = self.win.flip
+        self.frames = []
+
+        def swap():
+            self.now = (math.floor(self.now * 60 + 1e-8) + 1) / 60
+            result = original_flip()
+            self.frames.append((self.now, self.bar.phase, self.win.front))
+            return result
+
+        self.win.flip = swap
+        self.display = SyncDisplay(self.win, self.bar, 1 / 60, scene_buffer=self.buffer, event_driven=True)
+        self.win._neuro_tasks_sync_display = self.display
+        self.addCleanup(self.display.close)
+        for attribute, callback in (
+            ("perf_counter", lambda: self.now), ("perf_counter_ns", self.clock_ns),
+            ("sleep", lambda delay: setattr(self, "now", self.now + delay)),
+        ):
+            clock = patch.object(frame_timing.time, attribute, side_effect=callback)
+            clock.start()
+            self.addCleanup(clock.stop)
+
+    def clock_ns(self):
+        return round(self.now * 1_000_000_000)
+
+    def test_markers_share_the_task_swap_without_a_copy_or_an_overdue_random_edge(self):
+        self.bar.start()
+        self.now += 2
+        self.win.flip()
+        self.assertEqual(self.bar.phase, 0)
+        self.display.service()
+        self.gpio.gpio_write.assert_not_called()
+
+        records = []
+        flush_events = self.bar.flush_events
+
+        def flush():
+            records.extend(flush_events())
+
+        with patch.object(self.bar, "flush_events", side_effect=flush):
+            self.win.scene = "stimulus"
+            onset = frame_timing.flip_with_timestamps(self.win, sync_event="option_1_on", sync_phase=1)
+            self.win.scene = "still stimulus"
+            self.win.flip()
+            self.win.scene = "grey"
+            offset = frame_timing.flip_with_timestamps(self.win, sync_event="option_1_off", sync_phase=0)
+
+        self.assertEqual([r.task_event for r in records], ["option_1_on", "option_1_off"])
+        self.assertEqual([r.actual_perf_ns for r in records], [onset.actual_perf_ns, offset.actual_perf_ns])
+        self.assertEqual([call.args[2] for call in self.gpio.gpio_write.call_args_list], [1, 0])
+        self.messages.log.assert_has_calls([
+            unittest.mock.call("INFO", "sync_task_transition transition_num=1 event=option_1_on",
+                               timestamp_perf_ns=onset.actual_perf_ns),
+            unittest.mock.call("INFO", "sync_task_transition transition_num=2 event=option_1_off",
+                               timestamp_perf_ns=offset.actual_perf_ns),
+        ])
+        self.assertEqual([phase for _, phase, _ in self.frames], [0, 1, 1, 0])
+        self.assertEqual(self.display.extra_flip_count, 0)
+        self.buffer.save_and_show_front.assert_not_called()
+
+    def test_random_idle_swap_preserves_pending_task_work_and_phase(self):
+        self.bar.start()
+        self.win.flip()
+        self.now += 2
+        self.display.set_intertrial_idle(True)
+        task_callback = Mock()
+        self.win.callOnFlip(task_callback)
+        self.win.scene = "next task scene"
+        self.display.service(deadline_perf_s=self.now + 0.002)
+        self.assertEqual(self.display.extra_flip_count, 0)
+        self.display.service()
+        self.assertEqual(self.bar.phase, 1)
+
+        self.display.set_intertrial_idle(False)
+        self.assertEqual(self.display.extra_flip_count, 1)
+        self.assertEqual(self.win.scene, "next task scene")
+        task_callback.assert_not_called()
+
+        self.display.request_task_transition("choice_start")
+        self.win.flip()
+        self.assertEqual(self.bar.phase, 0)
+        self.assertEqual(self.display.extra_flip_count, 1)
+        self.assertEqual(self.win.front, "next task scene")
+        task_callback.assert_called_once_with()
+
+    def test_event_driven_packets_keep_the_bit_order_and_isolate_boundary_swaps(self):
+        callback = Mock()
+        self.win.callOnFlip(callback)
+        self.display.start_block_signal(3, 255)
+        start = self.frames[:]
+        bits = start_codeword(3, 255)
+        self.assertEqual([phase for _, phase, _ in start], [0, *bits])
+        self.assertGreaterEqual(start[1][0] - start[0][0], 3 * self.bar.bit_period_ns / 1e9)
+        self.assertGreaterEqual(self.now - start[-1][0], 3 * self.bar.bit_period_ns / 1e9 - 1e-9)
+        self.assertEqual(self.win.scene, "upcoming task scene")
+        callback.assert_not_called()
+
+        self.display.request_task_transition("discarded_at_footer", phase=1)
+        date = dt.date(2026, 12, 21)
+        self.display.finish_block_signal(date)
+        footer = self.frames[len(start):]
+        self.assertEqual([phase for _, phase, _ in footer], [0, *end_codeword(date), 0])
+        self.assertTrue(all(scene == "mask" for _, _, scene in footer))
+        self.assertGreaterEqual(footer[1][0] - footer[0][0], 3 * self.bar.bit_period_ns / 1e9)
+        self.assertGreaterEqual(footer[-1][0] - footer[-2][0], self.bar.bit_period_ns / 1e9 - 1e-9)
+        self.assertEqual(self.win.scene, "upcoming task scene")
+        callback.assert_not_called()
+
+
 class BlockStartSignalTests(unittest.TestCase):
     def tearDown(self):
         frame_timing.set_background_presenter(None)

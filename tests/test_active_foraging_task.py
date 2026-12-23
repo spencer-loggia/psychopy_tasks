@@ -134,6 +134,11 @@ class ActiveForagingTaskTests(unittest.TestCase):
             with self.subTest(value=value), self.assertRaisesRegex(ValueError, "choice_delay"):
                 validate_config({"choice_delay": value})
 
+    def test_sync_override_requires_boolean_config(self):
+        for value in (0, 1, None, "true"):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "sync_override"):
+                validate_config({"sync_override": value})
+
     def test_choice_delay_reaches_presenter(self):
         for delay in (None, 0.0, 0.066, [0.15, 0.3, 0.45]):
             with self.subTest(delay=delay), tempfile.TemporaryDirectory() as tmp:
@@ -253,7 +258,9 @@ class ActiveForagingTaskTests(unittest.TestCase):
             self.assertEqual(run.call_args.kwargs["sync_pin"], expected_pin)
             expected_sync = {**config["sync_bar"], **({"sync_pin": expected_pin} if extra_args else {})}
             self.assertEqual(run.call_args.kwargs["sync_bar"], expected_sync)
+            self.assertIs(run.call_args.kwargs["sync_override"], False)
 
+        config["sync_override"] = True
         for nested_pin in (24, None):
             config["sync_bar"]["sync_pin"] = nested_pin
             for extra_args in ([], ["--sync_pin", "23"]):
@@ -263,6 +270,7 @@ class ActiveForagingTaskTests(unittest.TestCase):
                 ), patch.object(task, "run_task", return_value="done") as run:
                     task.main()
                 self.assertEqual(run.call_args.kwargs["sync_bar"]["sync_pin"], 23 if extra_args else nested_pin)
+                self.assertIs(run.call_args.kwargs["sync_override"], True)
                 self.assertEqual(config["sync_bar"]["sync_pin"], nested_pin)
 
     def test_dot_fixation_config_reaches_task(self):
@@ -309,6 +317,11 @@ class ActiveForagingTaskTests(unittest.TestCase):
         for sequential, memory in ((False, False), (False, True), (True, False), (True, True)):
             with self.subTest(sequential=sequential, memory=memory), tempfile.TemporaryDirectory() as tmp:
                 self._exercise_task(Path(tmp), sequential, memory)
+
+    def test_sync_override_pauses_periodic_flips_in_trial_and_restores_them_after_clear(self):
+        for enabled in (True, False):
+            with self.subTest(enabled=enabled), tempfile.TemporaryDirectory() as tmp:
+                self._exercise_task(Path(tmp), True, True, sync_override=True, sync_enabled=enabled)
 
     def test_omitted_inter_pump_interval_defaults_to_pulse_width(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -370,7 +383,7 @@ class ActiveForagingTaskTests(unittest.TestCase):
     def _exercise_task(self, root, sequential, memory, *, gap=0.1,
                        image_size=(10, 10), output_rotation="normal", placement_options=None,
                        change_pulse=False, saccade_timeout=False, change_fixation=False, hold_failure=False,
-                       with_preview=False, tone_enabled=False):
+                       with_preview=False, tone_enabled=False, sync_override=False, sync_enabled=True):
         task = load_task()
         tone_factory = task.ChoicePeriodTone = Mock()
         control = PumpPulseControl(0.25, fixation_window_radius=150 if change_fixation else None)
@@ -387,6 +400,9 @@ class ActiveForagingTaskTests(unittest.TestCase):
         delays = [rng.choice(delay) if isinstance(delay, list) else delay for _ in widths]
         clock = FakeClock()
         utils = task.utils
+        if not sync_enabled:
+            utils.configure_sync_bar.return_value = None
+        trial_sync_active = sync_override and sync_enabled
         utils.split_background_from_palette.return_value = (128, 128, 128), {1: (255, 0, 0)}
         utils.load_shape_definitions.return_value = {i: Path("shape.svg") for i in range(4)}
         preview = Mock()
@@ -405,14 +421,25 @@ class ActiveForagingTaskTests(unittest.TestCase):
         utils.make_initiation_cue_stims.return_value = Mock(), Mock()
         image = np.zeros((image_size[1], image_size[0], 3), dtype=np.uint8)
         choices = [2, 3, 4, 1, None, 2]  # levels 1, 2, 3, timeout, no response, next trial
-        utils.TrialBufferManager.return_value.get_next_trial.side_effect = [dict(
+        payloads = [dict(
             type="trial", trial_idx=i, trial_options=[(sid, 1) for sid in range(4)],
             trial_option_meta=[(sid, 0, 0) for sid in range(4)],
             rendered={f"{sid}_1": image for sid in range(4)},
         ) for i in range(1, len(choices) + 1)]
+        queue_results = iter([None, *payloads] if trial_sync_active else payloads)
+
+        def get_next_trial(*, timeout=30.0):
+            if trial_sync_active and 0 < timeout < 30:
+                utils.service_sync_bar.assert_called_with(utils.setup_task_window.return_value[0])
+            return next(queue_results)
+
+        utils.TrialBufferManager.return_value.get_next_trial.side_effect = get_next_trial
         cue_times, gray_times, position_trials = [], [], []
 
         def present(**kwargs):
+            self.assertIs(kwargs["sync_override"], trial_sync_active)
+            if trial_sync_active:
+                utils.configure_sync_bar.return_value.set_intertrial_idle.assert_called_with(False)
             position_trials.append(kwargs["positions"])
             self.assertEqual(kwargs["choice_delay"], delays[kwargs["trial_num"] - 1])
             self.assertIsNone(kwargs["fix"])
@@ -509,6 +536,7 @@ class ActiveForagingTaskTests(unittest.TestCase):
                     EyeTrackingSettings(calibration=EyeCalibration(x_scale=1, y_scale=1))
                     if change_fixation else None
                 ),
+                sync_override=sync_override,
                 **placement_options,
             )
         task.PumpPulseControl.assert_called_once_with(
@@ -526,6 +554,12 @@ class ActiveForagingTaskTests(unittest.TestCase):
         )
         self.assertEqual(result, "done")
         self.assertEqual(len(cue_times), 6)  # Five registered choices plus one incomplete attempt.
+        self.assertIs(utils.configure_sync_bar.call_args.kwargs["event_driven"], sync_override)
+        if sync_enabled:
+            self.assertEqual(
+                [call.args[0] for call in utils.configure_sync_bar.return_value.set_intertrial_idle.call_args_list],
+                [True] + [False, True] * len(choices) if trial_sync_active else [],
+            )
         self.assertEqual(utils.TrialBufferManager.call_args.kwargs["config"]["n_trials"], 0)
         if tone_enabled:
             tone_factory.assert_called_once()

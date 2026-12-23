@@ -41,6 +41,15 @@ class ReplayBlockTests(unittest.TestCase):
     def pool(self):
         return json.loads(self.manager.state_path.read_text())[STATE_KEY]
 
+    def test_invalid_luminance_distribution_fails_before_creating_a_block(self):
+        for task in ("active_foraging", "rsvp"):
+            for distribution in ([1], [0, 0.5], [True, 0], [float("nan"), 1], [0, 1]):
+                with self.subTest(task=task, distribution=distribution), \
+                        self.assertRaisesRegex(ValueError, "luminance_level_dist"):
+                    self.prepare(task, n_lum_levels=2, luminance_level_dist=distribution,
+                                 use_luminance_levels=[0])
+        self.assertEqual(list(self.manager.blocks_dir.iterdir()), [])
+
     def test_add_only_actual_onsets_even_across_abort_and_repeated_items(self):
         block = self.prepare("active_foraging", add_re_present_stimuli=True)
         (block.output_dir / "behavior_log.tsv").write_text(
@@ -187,6 +196,15 @@ class ReplaySamplerTests(unittest.TestCase):
         rows, warnings, _ = self.exercise({STATE_KEY: [[0, 0, 0]]})
         self.assertEqual(warnings, [])
         self.assertTrue(all(r["re_presentation_index"] == "" for r in rows))
+
+    def test_replay_keeps_recorded_luminance_and_fallback_uses_weights(self):
+        rows, warnings, _ = self.exercise({
+            "re_presentation_prob": 1, STATE_KEY: [[0, 0, 0]],
+            "n_lum_levels": 2, "luminance_level_dist": [0, 1],
+        })
+        self.assertEqual([row["is_re_presentation"] for row in rows], ["1", "0", "0"])
+        self.assertEqual([row["lum_0"] for row in rows], ["0", "1", "1"])
+        self.assertEqual(len(warnings), 1)
 
     def test_interrupted_replay_returns_to_queue_without_rendering_a_replacement(self):
         cfg = {"re_presentation_prob": 1, STATE_KEY: [[0, 0, 0]] * 3}

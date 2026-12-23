@@ -200,10 +200,17 @@ class ActiveForagingFixationTests(unittest.TestCase):
                 require_hold=None, rotation=0, choice_delay=None, on_poll=None,
                 pre_options_cue_duration=0, pre_options_delay=0,
                 detect_pre_options_cue_touch=False, cue_size=20, initiation_hitbox_scale=1.5,
-                reference=None):
+                reference=None, sync_markers=None, sync_override=False):
         clock = FakeClock()
         module, psychopy = load_presenter(clock)
         window = Display(clock)
+        if sync_markers is not None:
+            def request_transition(event, phase=None):
+                window.callOnFlip(lambda: sync_markers.append((event, clock.ns)))
+
+            window._neuro_tasks_sync_display = types.SimpleNamespace(
+                request_task_transition=request_transition,
+            )
         if stop_after_s is not None:
             psychopy.event.getKeys = lambda *a, **kw: (
                 ["escape"] if clock.ns - window.anchor_ns >= stop_after_s * 1e9 else []
@@ -294,6 +301,7 @@ class ActiveForagingFixationTests(unittest.TestCase):
                 on_choice_start=choice_callback if on_choice_start is not None or hold_cue else None,
                 onset_cue=Stimulus(size=(cue_size, cue_size)) if hold_cue else None,
                 initiation_hitbox_scale=initiation_hitbox_scale,
+                sync_override=sync_override,
                 pressed_onset_cue=Stimulus() if hold_cue else None,
                 hold_before_choice=hold_cue if require_hold is None else require_hold,
                 hold_cue_to_init_time_s=hold_cue_to_init_time_s,
@@ -423,6 +431,60 @@ class ActiveForagingFixationTests(unittest.TestCase):
                     final_off = next(e for e in reversed(events) if e["event"].endswith("_off"))
                     self.assertEqual(final_off["timestamp_perf_ns"], choice["timestamp_perf_ns"])
                     self.assertEqual(window.scenes[-2:], [(), ()])
+
+    def test_trial_sync_marks_each_visual_flip_once_without_adding_swaps(self):
+        for delay in (0.0, 0.066):
+            with self.subTest(delay=delay):
+                settings = dict(hold_cue=True, choice_delay=delay)
+                _, _, _, _, baseline, _ = self.present(**settings)
+                markers = []
+                _, events, metadata, _, window, _ = self.present(
+                    **settings, sync_markers=markers, sync_override=True,
+                )
+                expected = [
+                    "onset_cue_on", "onset_cue_pressed", "option_1_dot", "option_1_on",
+                    "option_1_off", "option_2_dot", "option_2_on",
+                ]
+                if delay:
+                    expected.append("choice_delay_start")
+                expected.extend(("choice_start", "trial_clear"))
+                self.assertEqual(window.flips, baseline.flips)
+                self.assertEqual(markers, list(zip(expected, window.flips)))
+                final_offset = next(row for row in events if row["event"] == "option_2_off")
+                related_event = "choice_delay_start" if delay else "choice_start"
+                self.assertEqual(final_offset["timestamp_perf_ns"], dict(markers)[related_event])
+                self.assertEqual(metadata["gray_flip_perf_ns"], dict(markers)["trial_clear"])
+
+    def test_trial_sync_marks_incomplete_clear_and_leaves_other_profiles_unchanged(self):
+        for profile, override in (("active_foraging", True), ("active_foraging", False), ("match2cue", True)):
+            with self.subTest(profile=profile, override=override):
+                markers = []
+                _, events, metadata, _, window, _ = self.present(
+                    hold_cue=True, timeout=0.05, accepted_after=None,
+                    event_profile=profile, sync_markers=markers, sync_override=override,
+                )
+                self.assertIn("saccade_timeout", [event["event"] for event in events])
+                if profile == "active_foraging" and override:
+                    self.assertEqual(markers, list(zip(
+                        ("onset_cue_on", "onset_cue_pressed", "option_1_dot", "trial_clear"), window.flips,
+                    )))
+                    self.assertEqual(metadata["gray_flip_perf_ns"], dict(markers)["trial_clear"])
+                else:
+                    self.assertEqual(markers, [])
+
+    def test_trial_sync_marks_offer_clear_on_orderly_exit(self):
+        markers = []
+        result, events, _, _, window, _ = self.present(
+            accepted_after=0.02, abort_after=0.16,
+            sync_markers=markers, sync_override=True,
+        )
+        self.assertEqual(result, (True, None))
+        self.assertEqual([name for name, _ in markers], [
+            "option_1_dot", "option_1_on", "trial_clear",
+        ])
+        offset = next(row for row in events if row["event"] == "option_1_off")
+        self.assertEqual(offset["timestamp_perf_ns"], window.flips[-1])
+        self.assertEqual(markers[-1][1], window.flips[-1])
 
     def test_choice_delay_does_not_apply_when_presentation_and_choice_share_one_phase(self):
         for gated in (False, True):

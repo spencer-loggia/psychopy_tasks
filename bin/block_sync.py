@@ -102,6 +102,8 @@ def _configure_task_sync(win, config=None, *, session_logs=None, eye_tracker=Non
     protocol = {"version": 1, "experiment_number": experiment, "block_number": block,
                 "experiment_date": date.isoformat(), "start_code": START_CODE,
                 "end_code": END_CODE, "bit_order": "MSB first", "end_complete": False}
+    if kwargs.get("event_driven"):
+        protocol["transition_mode"] = "task_events"
 
     def save_protocol():
         if protocol_path is not None:

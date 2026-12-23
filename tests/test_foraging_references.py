@@ -1,4 +1,5 @@
 """Experiment persistence, sampling and reward/log identity for reference options."""
+from collections import Counter
 import csv
 import json
 import math
@@ -78,6 +79,40 @@ class ReferenceTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, r"reference\.luminance_levels"):
                     refs.plan_references(config, state, ROOT)
                 self.assertEqual(state, {})
+
+    def test_uniform_luminance_counterbalances_odd_sets_and_repeated_rows(self):
+        rows = [dict(set_id="A" if shape < 4 else "B", shape_index=shape, color_index=0)
+                for shape in range(7)]
+        rows.insert(0, rows[0].copy())
+        levels = (3, 7, 10)
+        schedule = refs.ReferenceLuminanceSchedule(rows, levels, None, seed=42)
+        across_cycles = Counter()
+        for cycle in range(1, 4):
+            order = random.Random(cycle).sample(rows, len(rows))
+            assignments = schedule.for_permutation(order, cycle)
+            for set_id in (None, "A", "B"):
+                counts = Counter(level for row, level in zip(order, assignments)
+                                 if set_id is None or row["set_id"] == set_id)
+                values = [counts[level] for level in levels]
+                self.assertLessEqual(max(values) - min(values), 1)
+            across_cycles.update((row["shape_index"], level) for row, level in zip(order, assignments))
+        for shape in range(7):
+            self.assertEqual([across_cycles[shape, level] for level in levels], [2 if shape == 0 else 1] * 3)
+
+    def test_weighted_luminance_uses_stratified_counts_and_skips_zero_weight(self):
+        rows = [dict(set_id="A", shape_index=shape, color_index=0) for shape in range(7)]
+        levels, probabilities = (3, 5, 7, 10), (0.1, 0.2, 0.7, 0)
+        schedule = refs.ReferenceLuminanceSchedule(rows, levels, probabilities, seed=42)
+        across_cycles = Counter()
+        for cycle in range(100):
+            assignments = schedule.for_permutation(rows, cycle)
+            counts = Counter(assignments)
+            for level, weight in zip(levels, probabilities):
+                target = len(rows) * weight
+                self.assertIn(counts[level], (math.floor(target), math.ceil(target)))
+            across_cycles.update(assignments)
+        for level, weight in zip(levels, probabilities):
+            self.assertAlmostEqual(across_cycles[level] / (100 * len(rows)), weight, delta=0.01)
 
     def test_independent_decisions_after_unseen_and_unanswered_attempts(self):
         info = dict(start_position=0, start_permutation=0, block_seed=42,
@@ -264,6 +299,7 @@ class ReferenceExperimentTests(unittest.TestCase):
 
     def test_visible_references_can_exceed_the_number_of_completed_choices(self):
         self.config["n"] = 3
+        self.config["luminance_level_dist"] = [0] * 5 + [1] + [0] * 5
         self.config["reference"].update(ref_prob=1, luminance_levels=[10])
         self.source.write_text(json.dumps(self.config))
         block = self.prepare()
@@ -276,6 +312,16 @@ class ReferenceExperimentTests(unittest.TestCase):
         self.assertEqual({row["lum_0"] for row in behavior[1:]}, {"10"})
         self.assertEqual(info["num_shown"], 4)
         self.assertEqual(self.progress()["current_position"], 4)
+
+    def test_reference_luminance_follows_distribution_without_an_explicit_level(self):
+        self.config.update(n=3, luminance_level_dist=[0] * 5 + [1] + [0] * 5)
+        self.config["reference"].pop("luminance_levels")
+        self.config["reference"]["ref_prob"] = 1
+        self.source.write_text(json.dumps(self.config))
+        block = self.prepare()
+        self.simulate(block)
+        behavior = read_table(block.output_dir / "behavior_log.tsv")
+        self.assertEqual({row["lum_0"] for row in behavior if row["is_catch_trial"] == "1"}, {"5"})
 
     def test_reference_positions_persist_across_blocks_and_restart_after_grid_exhaustion(self):
         definition = self.root / "single_reference.csv"
@@ -315,14 +361,16 @@ class ReferenceExperimentTests(unittest.TestCase):
             self.assertEqual(self.progress()["position_history"], {"4,4": history})
         self.assertGreater(resets, 0)
 
-    def test_probability_one_preserves_order_across_partial_exact_and_multiple_wraps(self):
-        self.config["reference"]["ref_prob"] = 1
+    def test_probability_one_preserves_order_and_balances_luminance_across_wraps(self):
+        self.config["reference"].update(ref_prob=1, luminance_levels=[3, 7])
         with Path(self.config["reference"]["definition"]).open(newline="") as stream:
             cycle_size = sum(1 for _ in csv.DictReader(stream))
         counts = (cycle_size - 6, 2, 7, cycle_size - 3, 2 * cycle_size + 8)
         self.config["n"] = max(self.config["n"], max(counts) + 2)
         self.source.write_text(json.dumps(self.config))
         total = 0
+        block_seeds, luminance_seeds = set(), set()
+        luminance_by_cycle = {}
         for count in counts:
             block = self.prepare()
             self.simulate(block, stop_at=count)
@@ -334,6 +382,23 @@ class ReferenceExperimentTests(unittest.TestCase):
             self.assertEqual(info["num_shown"], count)
             self.assertEqual(info["ref_set"],
                              [cycles[i // cycle_size][i % cycle_size] for i in range(total, total + count)])
+            block_seeds.add(info["block_seed"])
+            luminance_seeds.add(info["luminance_seed"])
+            receipts = [
+                json.loads(row["message"].removeprefix(refs.EXPOSURE_PREFIX))
+                for row in read_table(block.output_dir / "message_log.tsv")
+                if row["message"].startswith(refs.EXPOSURE_PREFIX)
+            ]
+            behavior = read_table(block.output_dir / "behavior_log.tsv")
+            self.assertEqual(len(receipts), count)
+            for index, receipt in enumerate(receipts, total):
+                cycle, position = divmod(index, cycle_size)
+                self.assertEqual((receipt["permutation_index"], receipt["permutation_position"]), (cycle, position))
+                value = receipt["lum_index"]
+                luminance_by_cycle.setdefault(cycle, {})[refs._identity(receipt)] = value
+                trial_index = receipt["trial_num"] - 1
+                if trial_index < len(behavior):
+                    self.assertEqual(int(behavior[trial_index]["lum_0"]), value)
             total += count
             self.assertEqual((progress["current_permutation"], progress["current_position"]),
                              divmod(total, cycle_size))
@@ -341,6 +406,14 @@ class ReferenceExperimentTests(unittest.TestCase):
         for prev, current in zip(cycles, cycles[1:]):
             self.assertCountEqual(prev, current)
             self.assertNotEqual(prev, current)
+        self.assertEqual(len(block_seeds), len(counts))
+        self.assertEqual(len(luminance_seeds), 1)
+        for cycle in range(total // cycle_size):
+            observed = luminance_by_cycle[cycle]
+            self.assertEqual(Counter(observed.values()), {3: cycle_size // 2, 7: cycle_size // 2})
+            if cycle:
+                for identity, value in observed.items():
+                    self.assertNotEqual(luminance_by_cycle[cycle - 1][identity], value)
 
     def test_zero_reveals_does_not_repeat_a_seeded_block(self):
         self.config["reference"]["ref_prob"] = 1e-12
@@ -512,6 +585,7 @@ class ReferenceExperimentTests(unittest.TestCase):
             else:
                 task.main()
         worker = utils.TrialBufferManager.call_args.kwargs["config"]
+        self.assertEqual(worker["luminance_level_dist"], cfg.get("luminance_level_dist"))
         if "use_luminance_levels" in cfg:
             self.assertEqual(worker["use_luminance_levels"], tuple(dict.fromkeys(cfg["use_luminance_levels"])))
             with patch("bin.afc_stimuli.render_afc_stimulus", return_value=np.zeros((2, 2, 3))):

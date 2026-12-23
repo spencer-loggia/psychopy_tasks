@@ -1905,6 +1905,7 @@ def present_trial_with_persistent_dots(
     require_saccade_to_all_options: bool = True,
     choice_delay: Optional[float] = None,
     initiation_hitbox_scale: float = AFC_HOLD_HITBOX_SCALE,
+    sync_override: bool = False,
 ):
     """Present stimuli one at a time, leave faint dots at their locations,
     show all dots for `choice_time`, then clear.
@@ -1927,7 +1928,8 @@ def present_trial_with_persistent_dots(
     choice in sequential or memory modes; None means zero. The initiation hold
     remains enforced throughout the delay. ``on_choice_start`` runs once in the
     display flip callback that opens choice input, after capturing the display
-    timestamp. It must not wait.
+    timestamp. It must not wait. With ``sync_override``, active foraging marks
+    each major visual transition on its existing flip.
     """
     from psychopy import core as _core
 
@@ -1953,6 +1955,10 @@ def present_trial_with_persistent_dots(
     # Their overlays track actual subject-display flips, independently of the
     # slower preview renderer and of whether a fixation has been accepted.
     is_active_foraging = event_profile == "active_foraging"
+
+    def _sync_event(event: str) -> Optional[str]:
+        return event if is_active_foraging and sync_override else None
+
     option_preview_items: List[Dict[str, Any]] = []
     preview_option_phase = False
     visible_option_indices: set[int] = set()
@@ -2305,7 +2311,7 @@ def present_trial_with_persistent_dots(
         bg_rect.draw()
         if fix is not None:
             fix.draw()
-        gray_timing = flip_with_timestamps(win)
+        gray_timing = flip_with_timestamps(win, sync_event=_sync_event("trial_clear"))
         _record_option_scene(gray_timing, [], option_phase=False)
         dots.clear()
         dot_records.clear()
@@ -2394,6 +2400,8 @@ def present_trial_with_persistent_dots(
             return _finish_incomplete_trial()
         if saccade_timed_out or initiation_cue_released:
             return _finish_incomplete_trial()
+        if is_active_foraging and sync_override and visible_option_indices:
+            _finish_incomplete_trial()
         return True, None
 
     if onset_cue is not None:
@@ -2425,7 +2433,7 @@ def present_trial_with_persistent_dots(
             pass
         # Discard old buffered taps. Current contact already in the cue can initiate.
         mouse_presses.reset()
-        oc_timing = flip_with_timestamps(win)
+        oc_timing = flip_with_timestamps(win, sync_event=_sync_event(_frame_event_name("onset_cue")))
         oc_perf = oc_timing.actual_perf_s
         logger.log_frame_flip(
             trial_num=trial_num,
@@ -2477,7 +2485,9 @@ def present_trial_with_persistent_dots(
                 pressed_onset_cue.draw()
                 if fix is not None:
                     fix.draw()
-                feedback_timing = flip_with_timestamps(win)
+                feedback_timing = flip_with_timestamps(
+                    win, sync_event=_sync_event("onset_cue_pressed") if pressed_onset_cue is not onset_cue else None,
+                )
                 if is_active_foraging:
                     logger.log_frame_flip(
                         trial_num=trial_num, event="onset_cue_pressed",
@@ -2519,7 +2529,9 @@ def present_trial_with_persistent_dots(
                     onset_cue.draw()
                     if fix is not None:
                         fix.draw()
-                    reset_timing = flip_with_timestamps(win)
+                    reset_timing = flip_with_timestamps(
+                        win, sync_event=_sync_event("onset_cue_reset") if pressed_onset_cue is not onset_cue else None,
+                    )
                     if is_active_foraging:
                         logger.log_frame_flip(
                             trial_num=trial_num, event="onset_cue_reset",
@@ -2634,7 +2646,7 @@ def present_trial_with_persistent_dots(
         _draw_pre_choice_overlay()
         if _poll_pre_choice_input("experimenter_exit_during_match_cue"):
             return _interrupted_result()
-        cue_timing = flip_with_timestamps(win)
+        cue_timing = flip_with_timestamps(win, sync_event=_sync_event(pre_options_cue_event))
         cue_perf = cue_timing.actual_perf_s
         _set_initiation_time(perf_ns=cue_timing.actual_perf_ns)
         logger.log_frame_flip(
@@ -2667,6 +2679,7 @@ def present_trial_with_persistent_dots(
                 win,
                 cue_offset_target,
                 poll_callback=_poll_pre_options_cue_phase,
+                sync_event=_sync_event(pre_options_delay_event if delay_frames > 0 else "pre_options_cue_off"),
             )
             if clear_timing is None:
                 return _interrupted_result()
@@ -3010,6 +3023,8 @@ def present_trial_with_persistent_dots(
     def _flip_prepared_scene(
         target_perf_s: Optional[float],
         abort_reason: str,
+        *,
+        sync_event: str,
         before_flip_callback: Optional[Callable[[], None]] = None,
     ):
         if target_perf_s is None:
@@ -3017,13 +3032,14 @@ def present_trial_with_persistent_dots(
                 return None
             if before_flip_callback is not None:
                 before_flip_callback()
-            return flip_with_timestamps(win)
+            return flip_with_timestamps(win, sync_event=_sync_event(sync_event))
         return transition_scheduler.flip_at(
             win,
             target_perf_s,
             poll_callback=lambda: _abort_from_input(abort_reason),
             poll_interval_s=poll_interval_s,
             before_flip_callback=before_flip_callback,
+            sync_event=_sync_event(sync_event),
         )
 
     def _start_dot_fixation(timing, targets):
@@ -3045,7 +3061,9 @@ def present_trial_with_persistent_dots(
         for dot in dots:
             dot.draw()
         _draw_pre_choice_overlay()
-        timing = _flip_prepared_scene(offset_target, "experimenter_exit_during_choice_delay")
+        timing = _flip_prepared_scene(
+            offset_target, "experimenter_exit_during_choice_delay", sync_event="choice_delay_start",
+        )
         if timing is not None:
             _record_option_scene(timing, [])
             logger.log_frame_flip(
@@ -3179,6 +3197,7 @@ def present_trial_with_persistent_dots(
                         fix.draw()
                     timing = _flip_prepared_scene(
                         choice_target, "experimenter_exit_during_choice_start",
+                        sync_event=_frame_event_name("choice_start"),
                         before_flip_callback=_open_choice_input,
                     )
                     if timing is None:
@@ -3210,9 +3229,13 @@ def present_trial_with_persistent_dots(
                         _draw_pre_choice_overlay()
                     elif fix is not None:
                         fix.draw()
+                    option_event = (
+                        f"option_{desired_index}_on" if desired_index is not None else f"option_{visible_index}_off"
+                    )
                     timing = _flip_prepared_scene(
                         minimum_onset if first_reveal and now < minimum_onset else None,
                         "experimenter_exit_during_gaze_contingent_stimulus",
+                        sync_event=option_event,
                     )
                     if timing is None:
                         return False
@@ -3220,7 +3243,7 @@ def present_trial_with_persistent_dots(
                     _record_option_scene(timing, [visible_index] if visible_index is not None else [])
                     if visible_index is not None:
                         logger.log_frame_flip(
-                            trial_num=trial_num, event=f"option_{visible_index}_on",
+                            trial_num=trial_num, event=option_event,
                             timestamp_perf_ns=timing.actual_perf_ns,
                             requested_timestamp_perf_ns=timing.requested_perf_ns,
                         )
@@ -3289,6 +3312,7 @@ def present_trial_with_persistent_dots(
                 dot_timing = _flip_prepared_scene(
                     next_visual_target_perf_s,
                     "experimenter_exit_during_isi",
+                    sync_event=_frame_event_name("dot", idx),
                 )
                 if dot_timing is None:
                     return _interrupted_result()
@@ -3329,6 +3353,7 @@ def present_trial_with_persistent_dots(
             stim_timing = _flip_prepared_scene(
                 next_visual_target_perf_s,
                 "experimenter_exit_during_stimulus",
+                sync_event=_frame_event_name("stim", idx),
             )
             if stim_timing is None:
                 return _interrupted_result()
@@ -3375,6 +3400,7 @@ def present_trial_with_persistent_dots(
                 break_timing = _flip_prepared_scene(
                     next_visual_target_perf_s,
                     "experimenter_exit_during_inter_stimulus_interval",
+                    sync_event=f"option_{idx}_off",
                 )
                 if break_timing is None:
                     return _interrupted_result()
@@ -3431,6 +3457,7 @@ def present_trial_with_persistent_dots(
             dot_timing = _flip_prepared_scene(
                 next_visual_target_perf_s,
                 "experimenter_exit_during_isi",
+                sync_event=_frame_event_name("choice_start" if gaze_choice_at_dot_onset else "dot"),
                 before_flip_callback=_open_choice_input if gaze_choice_at_dot_onset else None,
             )
             if dot_timing is None:
@@ -3472,6 +3499,7 @@ def present_trial_with_persistent_dots(
             stim_timing = _flip_prepared_scene(
                 next_visual_target_perf_s,
                 "experimenter_exit_during_stimulus",
+                sync_event=_frame_event_name("stim" if is_memory else "choice_start"),
                 before_flip_callback=(
                     _open_choice_input if not is_memory else None
                 ),
@@ -3545,6 +3573,7 @@ def present_trial_with_persistent_dots(
             choice_timing = _flip_prepared_scene(
                 next_visual_target_perf_s,
                 "experimenter_exit_during_choice_start",
+                sync_event=_frame_event_name("choice_start"),
                 before_flip_callback=_open_choice_input,
             )
             if choice_timing is None:
@@ -3585,9 +3614,9 @@ def present_trial_with_persistent_dots(
         if fix is not None:
             fix.draw()
     if click_registered or choice_deadline is None:
-        clear_timing = flip_with_timestamps(win)
+        clear_timing = flip_with_timestamps(win, sync_event=_sync_event("trial_clear"))
     else:
-        clear_timing = transition_scheduler.flip_at(win, choice_deadline)
+        clear_timing = transition_scheduler.flip_at(win, choice_deadline, sync_event=_sync_event("trial_clear"))
         if clear_timing is None:
             return True, None
     if choice_started and not click_registered:

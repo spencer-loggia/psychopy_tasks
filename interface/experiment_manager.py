@@ -17,6 +17,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator, Mapping, Optional
 
+from bin.afc_stimuli import luminance_probabilities, validate_luminance_levels
 from bin.task_clock import EXPERIMENT_ORIGIN_ENV, TaskClock
 from bin.sync_bar import SyncBarConfig
 from bin.block_sync import (
@@ -482,6 +483,14 @@ class ExperimentManager:
             }
 
         if launch_path.stem in {"active_foraging", "rsvp"}:
+            distribution = block_config.get("luminance_level_dist")
+            if distribution is not None:
+                n_lum_levels = block_config.get("n_lum_levels")
+                n_lum_levels = 1 if n_lum_levels is None else int(n_lum_levels)
+                levels = block_config.get("use_luminance_levels")
+                if levels is not None:
+                    levels = validate_luminance_levels(levels, n_lum_levels, field="use_luminance_levels")
+                luminance_probabilities(distribution, n_lum_levels, levels=levels)
             foraging_replay.prepare_block(
                 launch_path.stem, block_config, self.state, working_dir=self.working_dir,
             )
@@ -573,7 +582,7 @@ class ExperimentManager:
                 references.finish_references(
                     updated_state[key], info, block.output_dir / MESSAGE_LOG_FILENAME,
                 )
-            if changed or (finish_reference and info["num_shown"]):
+            if changed or (finish_reference and info.get("num_clips_shown", info["num_shown"])):
                 self.state.clear()
                 self.state.update(updated_state)
                 self._write_state()

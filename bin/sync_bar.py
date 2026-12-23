@@ -116,6 +116,7 @@ class SyncFlipRecord:
     transition_num: int
     gpio_perf_ns: int | None = None
     gpio_requested_perf_ns: int | None = None
+    task_event: str | None = None
 
 
 class SyncBar:
@@ -134,6 +135,7 @@ class SyncBar:
         rotation_degrees=0,
         native_size=None,
         event_logger=None,
+        message_logger=None,
         gpio_module=None,
         gpio_chip=None,
         sync_pin: int | None = None,
@@ -145,6 +147,7 @@ class SyncBar:
         self.config = config if isinstance(config, SyncBarConfig) else SyncBarConfig.from_mapping(config)
         self.win = win
         self.event_logger = event_logger
+        self.message_logger = message_logger
         self.preview_callback = preview_callback
         self.preview_enabled = True
         self._clock = time.perf_counter_ns if clock is None else clock
@@ -232,28 +235,42 @@ class SyncBar:
     def next_flip_perf_s(self) -> float:
         return math.inf if self._next_perf_ns is None else self._next_perf_ns / 1_000_000_000
 
-    def prepare_flip(self, target_perf_s: float | None = None) -> bool:
+    def prepare_flip(self, target_perf_s: float | None = None, *, allow_random=True,
+                     task_transition: tuple[str | None, int | None, int] | None = None) -> bool:
         """Draw the overlay last and arm at most one inversion for this swap.
 
         ``target_perf_s`` is the expected time of the imminent display refresh.
-        Missed deadlines produce one inversion, never a burst of catch-up edges.
+        Packet symbols take precedence over task requests. Random and task
+        transitions can each contribute at most one edge to a swap.
         """
         if not self.config.enabled or self._closed:
             return False
-        self.start()
+        if allow_random:
+            self.start()
         target_ns = self._clock() if target_perf_s is None else round(target_perf_s * 1_000_000_000)
-        if not self._pending and target_ns >= self._next_perf_ns:
-            self._pending = True
+        if not self._pending:
+            requested_ns = self._next_perf_ns
+            task_event = None
+            phase = None
             if self._word_bits:
-                phase = self._word_bits[self._word_index]
-                next_interval_ns = self.bit_period_ns
-                if self._word_index == len(self._word_bits) - 1 and self._word_kind == "start":
-                    next_interval_ns += self._interval_ns()
-            else:
+                if target_ns >= requested_ns:
+                    phase = self._word_bits[self._word_index]
+                    next_interval_ns = self.bit_period_ns
+                    if self._word_index == len(self._word_bits) - 1 and self._word_kind == "start":
+                        next_interval_ns += self._interval_ns()
+            elif task_transition is not None:
+                task_event, task_phase, requested_ns = task_transition
+                desired_phase = self.phase ^ 1 if task_phase is None else task_phase
+                if desired_phase != self.phase:
+                    phase = desired_phase
+                    next_interval_ns = self._interval_ns()
+            elif allow_random and requested_ns is not None and target_ns >= requested_ns:
                 phase = self.phase ^ 1
                 next_interval_ns = self._interval_ns()
-            self.win.callOnFlip(self._on_flip, self._next_perf_ns, next_interval_ns, phase)
-            self._pending_phase = phase
+            if phase is not None:
+                self.win.callOnFlip(self._on_flip, requested_ns, next_interval_ns, phase, task_event)
+                self._pending = True
+                self._pending_phase = phase
         draw_phase = self._pending_phase if self._pending else self.phase
         if draw_phase != self._drawn_phase:
             for index, rectangle in enumerate(self.rectangles):
@@ -264,7 +281,8 @@ class SyncBar:
             rectangle.draw()
         return self._pending
 
-    def _on_flip(self, requested_ns: int, next_interval_ns: int, phase: int) -> None:
+    def _on_flip(self, requested_ns: int, next_interval_ns: int, phase: int,
+                 task_event: str | None = None) -> None:
         if self._closed:
             return
         actual_ns = self._clock()
@@ -287,7 +305,7 @@ class SyncBar:
         if changed:
             self.transition_num += 1
             self._records.append(SyncFlipRecord(
-                requested_ns, actual_ns, self.phase, self.transition_num, gpio_ns, gpio_requested_ns,
+                requested_ns, actual_ns, self.phase, self.transition_num, gpio_ns, gpio_requested_ns, task_event,
             ))
         self._next_perf_ns = actual_ns + next_interval_ns
         if self._word_bits:
@@ -323,6 +341,11 @@ class SyncBar:
                         sync_transition_num=record.transition_num,
                         sync_phase=record.phase,
                     )
+            if record.task_event is not None and self.message_logger is not None:
+                self.message_logger.log(
+                    "INFO", f"sync_task_transition transition_num={record.transition_num} event={record.task_event}",
+                    timestamp_perf_ns=record.actual_perf_ns,
+                )
             if self.preview_enabled and self.preview_callback is not None:
                 self.preview_callback(record.phase)
         if self._gpio_error is not None:

@@ -14,6 +14,7 @@ The current processor checks whole-train ambiguity before validating packets. A 
 ## Preserve observed timing
 
 - Keep every recorded transition, including idle inversions, both edge directions and unmatched observations. Join labeled task edges using the transition number. RSVP continues from the latest phase, so either edge direction can mark an onset or clear. Use the recorded phases and original `task_time_ns`, preserving gaps and irregular timing.
+- For active foraging, include ITI inversions as ordinary alignment anchors. They share the same numbered edge stream as trial markers and have no task-event label. A standalone inversion may be deferred near the next cue. Use the realized edge sequence rather than assuming a pulse count per ITI.
 - Keep the electrical and optical timestamps separate. Use recorded photodiode edges as display anchors and retain the current measurement uncertainty and interpolation coverage. Preserve camera frame brackets. A missed camera edge or an unobserved interval must retain its existing uncertainty.
 - Test a periodic stream with both packets, header only and footer only. Add dropped or extra edges, inverted polarity, known drift, repeated same-date footers and clipped recording bounds. Check exact edge correspondences and that unresolved identity stays unresolved. Run the existing legacy regressions unchanged.
 

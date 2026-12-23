@@ -659,6 +659,7 @@ class ActiveForagingTaskTests(unittest.TestCase):
         self.assertEqual(result, "done")
         self.assertEqual(len(cue_times), 6)  # Five registered choices plus one incomplete attempt.
         self.assertIs(utils.configure_sync_bar.call_args.kwargs["event_driven"], sync_override)
+        self.assertIs(utils.configure_sync_bar.call_args.kwargs["reset_random_on_task_flip"], False)
         if sync_enabled:
             self.assertEqual(
                 [call.args[0] for call in utils.configure_sync_bar.return_value.set_intertrial_idle.call_args_list],

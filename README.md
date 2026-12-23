@@ -2189,7 +2189,10 @@ task or launcher. Missing or false `sync_override` keeps the standard randomized
 - **Active foraging** inverts the bar on each major displayed trial transition, including
   initiation cue, dots, offer reveals and clears, go cue, and the outcome clear. When two
   events share a display swap, such as the last offer offset and delay onset, they share
-  one inversion. Random sync resumes after the trial display clears.
+  one inversion. Random sync resumes after the trial display clears and runs
+  through the inter-trial interval. Trial markers leave the random timer intact.
+  A standalone sync swap is deferred near the next cue so it cannot use the
+  display time reserved for that cue. The cue still emits its own marker.
 - **RSVP** inverts the current bar phase on each actual stimulus onset and clear,
   including interruptions. The phase holds through the timed grey gaps. The random
   train runs while waiting to acquire or reacquire fixation and during timeouts.

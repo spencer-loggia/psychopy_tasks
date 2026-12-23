@@ -402,12 +402,7 @@ class EventDrivenSyncDisplayTests(unittest.TestCase):
         self.gpio = Mock()
         self.logger = Mock()
         self.messages = Mock()
-        self.bar = SyncBar(
-            self.win, SyncBarConfig(True, 20, 1.0, 0.0), event_logger=self.logger,
-            message_logger=self.messages,
-            rect_factory=lambda *args, **kwargs: Mock(), clock=self.clock_ns,
-            gpio_module=self.gpio, gpio_chip=0, sync_pin=16,
-        )
+        self.bar = self.make_bar()
         original_flip = self.win.flip
         self.frames = []
 
@@ -431,6 +426,15 @@ class EventDrivenSyncDisplayTests(unittest.TestCase):
 
     def clock_ns(self):
         return round(self.now * 1_000_000_000)
+
+    def make_bar(self, *, reset_random_on_task_flip=True):
+        return SyncBar(
+            self.win, SyncBarConfig(True, 20, 1.0, 0.0), event_logger=self.logger,
+            message_logger=self.messages,
+            rect_factory=lambda *args, **kwargs: Mock(), clock=self.clock_ns,
+            gpio_module=self.gpio, gpio_chip=0, sync_pin=16,
+            reset_random_on_task_flip=reset_random_on_task_flip,
+        )
 
     def test_markers_share_the_task_swap_without_a_copy_or_an_overdue_random_edge(self):
         self.bar._clock = lambda: self.clock_ns() + 25_000
@@ -493,6 +497,61 @@ class EventDrivenSyncDisplayTests(unittest.TestCase):
         self.assertEqual(self.display.extra_flip_count, 1)
         self.assertEqual(self.win.front, "next task scene")
         task_callback.assert_called_once_with()
+
+    def test_trial_markers_leave_a_random_edge_due_during_a_short_iti(self):
+        self.bar = self.display.bar = self.make_bar(reset_random_on_task_flip=False)
+        self.bar.start()
+        self.win.scene = "offer"
+        frame_timing.flip_with_timestamps(self.win, sync_event="option_1_on")
+        self.now += 0.55
+        self.win.scene = "grey"
+        clear = frame_timing.flip_with_timestamps(self.win, sync_event="trial_clear")
+        self.display.set_intertrial_idle(True)
+        iti_end = clear.actual_perf_s + 0.75
+        with patch.object(frame_timing, "_background_presenter", self.display):
+            self.assertTrue(frame_timing.wait_until(iti_end))
+
+        self.assertEqual(self.display.extra_flip_count, 1)
+        edge_time, phase, scene = self.frames[-1]
+        self.assertLess(clear.actual_perf_s, edge_time)
+        self.assertLess(edge_time, iti_end)
+        self.assertAlmostEqual(edge_time, 11.0)
+        self.assertAlmostEqual(self.bar.next_flip_perf_s, edge_time + 1.0)
+        self.assertEqual((phase, scene), (1, "grey"))
+        self.assertEqual([call.args[2] for call in self.gpio.gpio_write.call_args_list], [1, 0, 1])
+        self.assertEqual(self.messages.log.call_count, 2)
+
+    def test_iti_keeps_random_sync_and_reserves_time_for_the_next_cue(self):
+        self.bar = self.display.bar = self.make_bar(reset_random_on_task_flip=False)
+        self.bar.start()
+        self.win.scene = "grey"
+        clear = frame_timing.flip_with_timestamps(self.win, sync_event="trial_clear")
+        self.display.set_intertrial_idle(True)
+
+        def slow_idle_copy():
+            self.now += 0.072
+            FakeSceneBuffer.save_and_show_front(self.buffer)
+
+        self.buffer.save_and_show_front.side_effect = slow_idle_copy
+        deadline = clear.actual_perf_s + 2.12
+        with patch.object(frame_timing, "_background_presenter", self.display):
+            self.assertTrue(frame_timing.wait_until(deadline))
+        self.assertAlmostEqual(self.now, deadline)
+        self.assertEqual(self.display.extra_flip_count, 1)
+        self.assertEqual([phase for _, phase, _ in self.frames], [1, 0])
+        self.assertGreaterEqual(self.display._idle_swap_budget_s, 0.072)
+        self.assertLess(self.bar.next_flip_perf_s, deadline)
+
+        self.display.set_intertrial_idle(False)
+        self.win.scene = "cue"
+        cue = frame_timing.flip_with_timestamps(self.win, sync_event="onset_cue_on")
+        self.assertAlmostEqual(cue.actual_perf_s, math.ceil(deadline * 60) / 60)
+        self.assertEqual([phase for _, phase, _ in self.frames], [1, 0, 1])
+        self.assertEqual(self.buffer.save_and_show_front.call_count, 1)
+        # Only the two task flips are labeled. The idle edge remains part of
+        # the same ordered electrical/optical stream.
+        self.assertEqual(self.messages.log.call_count, 2)
+        self.assertIn("transition_num=3 event=onset_cue_on", self.messages.log.call_args.args[1])
 
     def test_event_driven_packets_keep_the_bit_order_and_isolate_boundary_swaps(self):
         callback = Mock()

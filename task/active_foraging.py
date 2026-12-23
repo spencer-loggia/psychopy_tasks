@@ -859,6 +859,7 @@ def run_task(
         experimenter_preview=experimenter_preview,
         rotation_degrees=stimulus_rotation_degrees,
         frame_duration_s=frame_dur, msg_logger=msg_logger, event_driven=sync_override,
+        reset_random_on_task_flip=False,
     )
     trial_sync_active = sync_override and sync_display is not None
     if trial_sync_active:
@@ -1201,7 +1202,9 @@ def run_task(
             )
             if experimenter_preview is not None:
                 experimenter_preview.set_trial_progress(trial_num, n_trials, completed_trials=completed_trials)
-            if _poll_experimenter_controls():
+            # The preceding ITI has already serviced the idle train. Give a
+            # ready trial its cue without starting a standalone sync swap.
+            if _poll_experimenter_controls(service_sync=not trial_sync_active):
                 task_end_notes = "experimenter_exit"
                 msg_logger.log("WARN", "experimenter_exit_before_trial_start")
                 break
@@ -1401,7 +1404,7 @@ def run_task(
                     "scope=scheduled_visual_transitions"
                 ),
             )
-            if _poll_experimenter_controls():
+            if _poll_experimenter_controls(service_sync=not trial_sync_active):
                 task_end_notes = "experimenter_exit"
                 msg_logger.log("WARN", f"experimenter_exit_after_outcome trial_num={trial_num}")
                 break
@@ -1413,7 +1416,8 @@ def run_task(
                 # rather than adding another outcome-dependent pause after it.
                 if not wait_until(
                     (iti_start_ns + round(iti_plan.scheduled_s * 1_000_000_000)) / 1_000_000_000,
-                    poll_callback=_poll_experimenter_controls,
+                    # wait_until services sync against the ITI deadline.
+                    poll_callback=lambda: _poll_experimenter_controls(service_sync=False),
                 ):
                     task_end_notes = "experimenter_exit"
                     msg_logger.log("WARN", f"experimenter_exit_during_iti trial_num={trial_num}")

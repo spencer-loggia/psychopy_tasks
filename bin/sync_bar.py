@@ -140,6 +140,7 @@ class SyncBar:
         gpio_chip=None,
         sync_pin: int | None = None,
         preview_callback=None,
+        reset_random_on_task_flip=True,
         clock=None,
         rng=None,
         rect_factory=None,
@@ -152,6 +153,7 @@ class SyncBar:
         self.preview_enabled = True
         self._clock = time.perf_counter_ns if clock is None else clock
         self._rng = random.Random() if rng is None else rng
+        self._reset_random_on_task_flip = reset_random_on_task_flip
         self._gpio = gpio_module
         self._chip = gpio_chip
         self._pin = sync_pin
@@ -264,7 +266,7 @@ class SyncBar:
                 desired_phase = self.phase ^ 1 if task_phase is None else task_phase
                 if desired_phase != self.phase:
                     phase = desired_phase
-                    next_interval_ns = self._interval_ns()
+                    next_interval_ns = self._interval_ns() if self._reset_random_on_task_flip else None
             elif allow_random and requested_ns is not None and target_ns >= requested_ns:
                 phase = self.phase ^ 1
                 next_interval_ns = self._interval_ns()
@@ -282,7 +284,7 @@ class SyncBar:
             rectangle.draw()
         return self._pending
 
-    def _on_flip(self, requested_ns: int, next_interval_ns: int, phase: int,
+    def _on_flip(self, requested_ns: int, next_interval_ns: int | None, phase: int,
                  task_event: str | None = None, flip_capture: dict[str, int] | None = None) -> None:
         if self._closed:
             return
@@ -310,7 +312,8 @@ class SyncBar:
             self._records.append(SyncFlipRecord(
                 requested_ns, actual_ns, self.phase, self.transition_num, gpio_ns, gpio_requested_ns, task_event,
             ))
-        self._next_perf_ns = actual_ns + next_interval_ns
+        if next_interval_ns is not None:
+            self._next_perf_ns = actual_ns + next_interval_ns
         if self._word_bits:
             self._word_index += 1
             if self._word_index == len(self._word_bits):

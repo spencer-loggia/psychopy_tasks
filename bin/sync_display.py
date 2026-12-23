@@ -145,6 +145,7 @@ class SyncDisplay:
         self._footer_complete = False
         self.event_driven = event_driven
         self._intertrial_idle = False
+        self._idle_swap_budget_s = 3 * self.frame_duration_s
         self._task_transition = None
         self._codeword_active = False
         # A symbol occupies whole refreshes and is never shorter than 1/15 s.
@@ -216,11 +217,15 @@ class SyncDisplay:
         if now < target - frame_timing.DEFAULT_FLIP_SUBMISSION_LEAD_FRACTION * self.frame_duration_s:
             return
         refresh = self._next_refresh(now)
-        # Reserve a full refresh before task/input/reward deadlines for task
-        # preparation. A due bar inversion joins the ordinary task swap.
-        if deadline_perf_s is not None and refresh + self.frame_duration_s >= deadline_perf_s:
+        # Keep room to prepare the next task swap. In event-driven mode an
+        # idle swap also budgets for the buffer copies and any measured stall.
+        # The task's next marked swap can supply an edge if the idle one is due too late.
+        ready = max(refresh, now + self._idle_swap_budget_s) if self.event_driven else refresh
+        if deadline_perf_s is not None and ready + self.frame_duration_s >= deadline_perf_s:
             return
         self._flip_sync_only(allow_random=True)
+        if self.event_driven:
+            self._idle_swap_budget_s = max(self._idle_swap_budget_s, time.perf_counter() - now)
 
     def _run_word(self, kind, *, mask=False):
         first = True
@@ -337,6 +342,7 @@ def configure_sync_bar(
     win, config=None, *, sync_pin=18, event_logger=None,
     experimenter_preview=None, rotation_degrees=0, frame_duration_s=1 / 60,
     msg_logger=None, experiment_number=0, block_number=0, before_start=None, event_driven=False,
+    reset_random_on_task_flip=True,
 ):
     config = SyncBarConfig.from_mapping(config, sync_pin=sync_pin)
     sync_pin = config.sync_pin
@@ -377,6 +383,7 @@ def configure_sync_bar(
             win, config, rotation_degrees=rotation_degrees,
             event_logger=event_logger, message_logger=msg_logger, gpio_module=gpio, gpio_chip=chip,
             sync_pin=sync_pin, preview_callback=preview_callback,
+            reset_random_on_task_flip=reset_random_on_task_flip,
         )
         display = SyncDisplay(
             win, bar, frame_duration_s, gpio_module=gpio, gpio_chip=chip,
